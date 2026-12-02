@@ -219,11 +219,11 @@ public class ServerMain {
 	}
 	
 	// [13주차 추가] 점수판 전송
-	// /SCORE 이름: 점수 이름: 점수..... ex) /SCORE user1: 15 user2: 20
+	// /SCORE 라운드 이름 점수 ...   ex) /SCORE 1 user1 10 user2 7
 	private static void sendScore() {
-		StringBuilder sb = new StringBuilder("/SCORE");
+		StringBuilder sb = new StringBuilder("/SCORE " + currentRound);
 		for (Map.Entry<String, Integer> e : scores.entrySet()) {
-			sb.append(" ").append(e.getKey()).append(":").append(e.getValue());
+			sb.append(" ").append(e.getKey()).append(" ").append(e.getValue());
 		}
 		broadcast(sb.toString());
 	}
@@ -272,7 +272,7 @@ public class ServerMain {
 	}
 
 	// [13주차 추가] 게임 종료 : 최종 순위 전송 후 대기 상태로
-	// /END 순위:이름:점수 ... ex) /END 1:user1:20 2:user2:15 2:user3:15
+	// /RANK 라운드 순위 이름 점수 ...   ex) /RANK 3 1 user1 20 2 user2 15 2 user3 15
 	// 반드시 synchronized 안에서
 	private static void endGame() {
 		// 1. 점수 높은 순으로 정렬
@@ -280,14 +280,14 @@ public class ServerMain {
 		list.sort((a, b) -> b.getValue() - a.getValue()); // 점수 정렬. 결과가 음수면 a가 앞, 양수면 b가 앞이 됨.
 
 		// 2. 순위 결정 (점수가 앞 사람과 같으면, 순위 유지)
-		StringBuilder sb = new StringBuilder("/END");
+		StringBuilder sb = new StringBuilder("/RANK " + currentRound);
 		int rank = 0;
 		for (int i = 0; i < list.size(); i++) {
 			Map.Entry<String, Integer> e = list.get(i);
 			if (i == 0 || !e.getValue().equals(list.get(i - 1).getValue())) {
 				rank = i + 1;
 			}
-			sb.append(" ").append(rank).append(":").append(e.getKey()).append(":").append(e.getValue());
+			sb.append(" ").append(rank).append(" ").append(e.getKey()).append(" ").append(e.getValue());
 		}
 		// 3. 대기 상태로 변경 후 전송
 		gameRunning = false; // 이 이후로 다시 /READY가 가능해짐
