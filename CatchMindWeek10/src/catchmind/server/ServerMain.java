@@ -48,7 +48,8 @@ public class ServerMain {
 	private static String word = null; // 제시어
 
 	// [13주차 추가] 점수 / 출제 순서 / 게임 진행
-	private static final int SCORE_CORRECT = 10; // 정답자 점수
+	private static final int SCORE_CORRECT = 100; // 처음으로 정답 맞춘 정답자 점수 (다음부터 순서대로 2등은 70, 3등은 40..)
+	private static final int SCORE_WRONG = -10; // 오답 입력 시 감점
 	private static final int SCORE_DRAWER = 5; // 출제자 점수 (누군가 맞혔을 때만)
 	private static final int RESULT_SECONDS = 3; // 결과 화면을 보여주는 시간
 	private static final Map<String, Integer> scores = new LinkedHashMap<>(); // 닉네임 -> 점수
@@ -57,7 +58,7 @@ public class ServerMain {
 	private static boolean gameRunning = false; // 게임 전체 진행 여부
 	private static Thread roundTimer = null; // 현재 라운드의 시간 종료 타이머
 	private static final List<String> solved = new ArrayList<>(); // 현재 라운드 정답자 (맞힌 순서로)
-	
+
 	public static void main(String[] args) throws IOException {
 		try (ServerSocket ss = new ServerSocket(PORT)) {
 			// [13주차 추가] 제시어 읽기 : 한글 2~10자 단어들
@@ -172,10 +173,11 @@ public class ServerMain {
 		}
 		word = WORDS.get(currentRound); // [13주차 변경] 단어를 섞인 목록에서 순서대로 가져옴 -> 한 게임 안에선 중복 단어 등장 x
 		currentRound++;
-		// ready.clear(); // 다음 라운드 준비를 위해 준비 상태 초기화 -> [13주차 변경] startGame()에서 한 번만 비우고, 라운드마다 ready 안받으므로 필요 없음
+		// ready.clear(); // 다음 라운드 준비를 위해 준비 상태 초기화 -> [13주차 변경] startGame()에서 한 번만
+		// 비우고, 라운드마다 ready 안받으므로 필요 없음
 
 		solved.clear(); // 정답자 목록은 라운드마다 비움
-		
+
 		broadcast("/START " + currentRound + " " + drawer + " " + ROUND_SECONDS);
 		clients.get(drawer).send("/WORD " + word); // 제시어는 출제자에게만
 		System.out.println("(제시어: " + word + ")"); // 서버 콘솔 확인용
@@ -210,16 +212,16 @@ public class ServerMain {
 
 	// [13주차 추가] 초성 힌트 -> 초성 추출해서 힌트 보여주기
 	private static String chosung(String text) {
-		String cho =  "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+		String cho = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
 		StringBuilder sb = new StringBuilder();
 		for (char c : text.toCharArray()) {
 			sb.append(cho.charAt((c - '가') / 588));
 		}
 		return sb.toString();
 	}
-	
+
 	// [13주차 추가] 점수판 전송
-	// /SCORE 라운드 이름 점수 ...   ex) /SCORE 1 user1 10 user2 7
+	// /SCORE 라운드 이름 점수 ... ex) /SCORE 1 user1 10 user2 7
 	private static void sendScore() {
 		StringBuilder sb = new StringBuilder("/SCORE " + currentRound);
 		for (Map.Entry<String, Integer> e : scores.entrySet()) {
@@ -234,9 +236,9 @@ public class ServerMain {
 		// 1. 결과에 표시할 사람 = 1등 (아무도 못 맞혔으면 '-')
 		String winner = solved.isEmpty() ? "-" : solved.get(0);
 		if (!solved.isEmpty()) {
-			scores.merge(drawer,  SCORE_DRAWER, Integer::sum); // 출제자 + 5. 정답자 점수는 checkAnswer에서 처리
+			scores.merge(drawer, SCORE_DRAWER, Integer::sum); // 출제자 + 5. 정답자 점수는 checkAnswer에서 처리
 		}
-		
+
 		// 2. 결과 + 점수 전송 (RESULT 다음에 바로 SCORE)
 		broadcast("/RESULT " + currentRound + " " + winner + " " + word);
 		sendScore();
@@ -272,7 +274,7 @@ public class ServerMain {
 	}
 
 	// [13주차 추가] 게임 종료 : 최종 순위 전송 후 대기 상태로
-	// /RANK 라운드 순위 이름 점수 ...   ex) /RANK 3 1 user1 20 2 user2 15 2 user3 15
+	// /RANK 라운드 순위 이름 점수 ... ex) /RANK 3 1 user1 20 2 user2 15 2 user3 15
 	// 반드시 synchronized 안에서
 	private static void endGame() {
 		// 1. 점수 높은 순으로 정렬
@@ -428,6 +430,8 @@ public class ServerMain {
 					} else if (message.startsWith("/CLEAR")) { // 선 하나 지우기
 						handleClear(message);
 						// broadcast("/CLEAR " + name + ": " + "님이 전체 삭제 하였습니다.");
+					} else if (message.startsWith("/GUESS ")){
+						handleGuess(message.substring(7).trim());
 					} else if (message.equals("/READY")) {
 						handleReady();
 					} else // [!] 이 else 전에 다른 채팅 프로토콜 추가
@@ -535,34 +539,50 @@ public class ServerMain {
 			}
 		}
 
-		// [13주차 변경] 정답 판정 : 맞히면 등수별로 차등 점수, 전원이 맞히면 라운드 종료
-		// true -> 채팅으로 보내지 않음
+		// [13주차 변경] 채팅에 정답이 들어 있는지 검사 (정답 판정은 handleGuess가 함)
+		// true -> 전체 채팅으로 보내지 않음
 		boolean checkAnswer(String text) {
 			synchronized (ServerMain.class) {
-				// 1. 출제자나 이미 맞힌 사람이 정답을 말하려 함 -> 차단
-				if (drawer != null && (name.equals(drawer) || solved.contains(name)) && text.contains(word)) {
-					send("/ERROR ANSWER_LEAK");
-					return true;
+				if (drawer == null || !text.contains(word)) {
+					return false; // 일반 채팅
 				}
-				// 2. 정답이 아님 -> 일반 채팅
-				if (drawer == null || name.equals(drawer) || !text.equals(word)) {
-					return false;
+				if (name.equals(drawer) || solved.contains(name)) {
+					send("/ERROR ANSWER_LEAK"); // 정답을 아는 사람 -> 차단
+				} else {
+					send("/CHAT_MSG " + name + ": " + text); // 모르는 사람 -> 본인에게만 보여줌
 				}
+				return true;
+			}
+		}
 
-				// 3. 정답 -> 등수 점수 (1등 10, 2등 7, 3등부터 4)
-				int point = Math.max(4, SCORE_CORRECT - 3 * solved.size());
+		// [13주차 추가] /GUESS 정답 : 맞히면 순서에 따라 해당 등수 점수, 틀리면 감점
+		void handleGuess(String text) {
+			synchronized (ServerMain.class) {
+				// 1. 라운드 중이 아니거나, 출제자거나, 이미 맞힌 사람 -> 무시
+				if (drawer == null || name.equals(drawer) || solved.contains(name)) {
+					return;
+				}
+				// 2. 오답 -> 감점 (쓴 내용은 공개하지 않음)
+				if (!text.equals(word)) {
+					scores.merge(name, SCORE_WRONG, Integer::sum);
+					broadcast("/NOTICE " + name + " 님 오답! (" + SCORE_WRONG + ")");
+					sendScore();
+					return;
+				}
+				// 3. 정답 -> 등수 점수 (1등 100, 2등 70, 3등부터 40)
+				int point = Math.max(40, SCORE_CORRECT - 30 * solved.size());
 				scores.merge(name, point, Integer::sum);
 				solved.add(name);
 				broadcast("/NOTICE " + name + " 님 정답! (" + solved.size() + "등 +" + point + ")");
 
-				// 4. 아직 못 맞힌 사람이 있으면 라운드 계속
+				// 4. 아직 못 맞힌 사람이 있으면 점수만 갱신하고 라운드 계속
 				for (String n : clients.keySet()) {
 					if (!n.equals(drawer) && !solved.contains(n)) {
-						return true;
+						sendScore();
+						return;
 					}
 				}
 				endRound(); // 전원 정답
-				return true;
 			}
 		}
 

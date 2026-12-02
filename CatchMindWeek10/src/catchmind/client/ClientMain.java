@@ -523,7 +523,14 @@ public class ClientMain extends JFrame {
             refreshStandings();
             updateReadyButton();
         } else {
-            String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
+            String me = nickname.getText().trim();
+            if (message.startsWith("/NOTICE " + me + " 님 정답!")) {
+            	setGuessingAllowed(false, "정답!"); // 맞혔으면 입력칸 끄기
+            } else if (message.startsWith("/NOTICE " + me + " 님 오답!")) {
+            	guessHint.setText("오답!"); // 다시 시도할 수 있게 입력칸은 그대로
+            }
+        	
+        	String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
                     : message.startsWith("/NOTICE ") ? "[안내] " + message.substring(8) : message;
             chat.append(text + "\n"); chat.setCaretPosition(chat.getDocument().getLength());
         }
@@ -803,7 +810,7 @@ public class ClientMain extends JFrame {
         }
         guessInput.setText("");
         guessHint.setText("제출했어요");
-        sendRaw("/CHAT " + answer);
+        sendRaw("/GUESS " + answer);
         guessInput.requestFocusInWindow();
     }
 
