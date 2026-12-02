@@ -39,11 +39,21 @@ public class ServerMain {
 
 	// [12주차 추가] 게임 상태 -> clients처럼 반드시 syncronized(ServerMain.class)안에서만 사용
 	private static final String[] WORDS = { "사과", "고양이", "자전거", "우산", "기차" };
-	private static final int ROUND_SECONDS = 10; // 테스트용이라, 임시로 10으로 설정 (실제는 60으로 세팅할 것)
+	private static final int ROUND_SECONDS = 60; // 테스트용이라, 임시로 10으로 설정 (실제는 60으로 세팅할 것)
 	private static final Set<String> ready = new HashSet<>(); // 준비한 사람 닉네임
 	private static int currentRound = 0;  // 현재 라운드 번호
 	private static String drawer = null;  // 출제자 (null이면 대기 중)
 	private static String word = null;    // 제시어
+	
+	// [13주차 추가] 점수 / 출제 순서 / 게임 진행
+    private static final int SCORE_CORRECT = 10;  // 정답자 점수
+    private static final int SCORE_DRAWER = 5;    // 출제자 점수 (누군가 맞혔을 때만)
+    private static final int RESULT_SECONDS = 3;  // 결과 화면을 보여주는 시간
+    private static final Map<String, Integer> scores = new LinkedHashMap<>(); // 닉네임 -> 점수
+    private static final List<String> drawerOrder = new ArrayList<>();        // 출제 순서
+    private static int orderIndex = 0;            // 다음 출제자가 drawerOrder의 몇 번째인지
+    private static boolean gameRunning = false;   // 게임 전체 진행 여부
+    private static Thread roundTimer = null; // 현재 라운드의 시간 종료 타이머
 	
 	
 	public static void main(String[] args) throws IOException {
@@ -110,14 +120,50 @@ public class ServerMain {
 		broadcast("/PLAYERS " + String.join(" ", clients.keySet()));
 	}
 
+	// [13주차 추가] 게임 시작 : 점수 초기화 + 출제 순서 만들기 -> 첫 라운드 시작
+	// 반드시 synchronized 안에서 호출 (handleReady에서 부름)
+	private static void startGame() {
+		scores.clear();
+		drawerOrder.clear();
+		for (String n : clients.keySet()) { // 현재 접속자 = 이번 게임 참가자
+			scores.put(n,  0); // 점수는 0점으로 시작
+			drawerOrder.add(n);
+		}
+		Collections.shuffle(drawerOrder); // 출제 순서는 무작위로
+		orderIndex = 0; 
+		currentRound = 0; // 매 게임마다 1라운드부터 다시 시작
+		gameRunning = true;
+		ready.clear(); // 준비 상태 : 게임 시작 시 한 번만 비움
+		
+		broadcast("/NOTICE 게임을 시작합니다. 총 " + drawerOrder.size() + "라운드");
+		startRound();
+	}
+	
+	
+	// [13주차 추가] 출제 순서에서 다음 출제자 선택
+	// 퇴장한 사람 차례는 건너뛰고, 더이상 남은 차례가 없으면 null(즉 모두 한번씩 출제한 것)
+	private static String nextDrawer() {
+		while (orderIndex < drawerOrder.size()) {
+			String n = drawerOrder.get(orderIndex++);
+			if (clients.containsKey(n)) {
+				return n; // 아직 접속 중인 유저
+			}
+		}
+		return null;
+	}
+	
+	
 	// [12주차 추가] 라운드 시작
 	private static void startRound() {
 		Random random = new Random();
-		List<String> names = new ArrayList<>(clients.keySet());
-		drawer = names.get(random.nextInt(names.size())); // 출제자 랜덤 선정
+		drawer = nextDrawer(); // 출제자는 순서대로(어짜피 shuffle()로 섞으므로, 출제자 순서는 시작 시점에 랜덤으로 결정됨)
+		if (drawer == null) { // 모두 한 번씩 출제한 경우 -> 게임 종료
+			endGame(); 
+			return;
+		}
 		word = WORDS[random.nextInt(WORDS.length)]; // 제시어 랜덤 선정
 		currentRound++;
-		ready.clear(); // 다음 라운드 준비를 위해 준비 상태 초기화
+		// ready.clear(); // 다음 라운드 준비를 위해 준비 상태 초기화 -> [13주차 변경] startGame()에서 한 번만 비우고, 라운드마다 ready 안받으므로 필요 없음
 		
 		broadcast("/START " + currentRound + " " + drawer + " " + ROUND_SECONDS);
 	    clients.get(drawer).send("/WORD " + word); // 제시어는 출제자에게만
@@ -141,16 +187,87 @@ public class ServerMain {
 	    }, "timer-round-" + thisRound);
 	    timer.setDaemon(true);
 	    timer.start();
+	    roundTimer = timer; // [13주차 추가] endRound()에서 깨울 수 있도록 보관
+	   
 	}
 	
-	// [12주차 추가] 라운드 종료
-	// winner : 맞힌 사람 닉네임 (시간 초과 시 '-'로 표시)
-	private static void endRound(String winner) {
-		broadcast("/RESULT " + currentRound + " " + winner + " " + word);
-		drawer = null; // drawer = null이면, 대기 상태라는 뜻. 이거 안하면 영원히 다음 라운드 시작 불가 (handleReady()가 drawer != null이면 ALERAY_PLAYING을 보내기 때문
-		word = null;
+	// [13주차 추가] 점수판 전송
+	// /SCORE 이름: 점수 이름: 점수..... ex) /SCORE user1: 15 user2: 20
+	private static void sendScore() {
+		StringBuilder sb = new StringBuilder("/SCORE");
+		for (Map.Entry<String, Integer> e : scores.entrySet()) {
+			sb.append(" ").append(e.getKey()).append(":").append(e.getValue());
+		}
+		broadcast(sb.toString());
 	}
 	
+	
+	// [13주차 변경] 라운드 종료
+    // winner : 맞힌 사람 닉네임 (시간 초과 시 '-')
+    private static void endRound(String winner) {
+            // 1. 점수 계산 (drawer를 null로 비우기 전에 해야 함)
+            if (!winner.equals("-")) {
+                    scores.merge(winner, SCORE_CORRECT, Integer::sum); // 정답자 +10
+                    scores.merge(drawer, SCORE_DRAWER, Integer::sum);  // 출제자 +5
+            }
+
+            // 2. 결과 + 점수 전송 (RESULT 다음에 바로 SCORE)
+            broadcast("/RESULT " + currentRound + " " + winner + " " + word);
+            sendScore();
+
+            // 3. 라운드 상태 초기화
+            drawer = null;
+            word = null;
+            // 라운드 끝 -> 해당 라운드의 타이머를 정리
+    	    // 자고 있던 타이머 -> InterruptedException으로 깨어나서 바로 return;
+    	    // 이 기능으로, 다음 게임의 같은 번호 라운드를 잘못 끝내버리는 문제 방지 가능
+            if (roundTimer != null) { // 이 라운드의 시간 종료 타이머 정리
+                    roundTimer.interrupt();
+                    roundTimer = null;
+            }
+
+            // 4. 결과 화면 RESULT_SECONDS초 뒤 다음 라운드 (마지막이면 startRound가 게임 종료 처리)
+            int finishedRound = currentRound;
+            Thread next = new Thread(() -> {
+                    try {
+                            Thread.sleep(RESULT_SECONDS * 1000L); // lock 밖에서 대기
+                    } catch (InterruptedException e) {
+                            return;
+                    }
+                    synchronized (ServerMain.class) {
+                            // 게임 진행 중 + 대기 상태 + 내가 기다린 라운드 그대로 -> 다음 라운드
+                            if (gameRunning && drawer == null && currentRound == finishedRound) {
+                                    startRound();
+                            }
+                    }
+            }, "next-round-" + finishedRound);
+            next.setDaemon(true);
+            next.start();
+    }
+	
+	// [13주차 추가] 게임 종료 : 최종 순위 전송 후 대기 상태로
+    // /END 순위:이름:점수 ...   ex) /END 1:user1:20 2:user2:15 2:user3:15
+    // 반드시 synchronized 안에서
+    private static void endGame() {
+    	// 1. 점수 높은 순으로 정렬
+    	List<Map.Entry<String, Integer>> list = new ArrayList<>(scores.entrySet());
+    	list.sort((a, b) -> b.getValue() - a.getValue()); // 점수 정렬. 결과가 음수면 a가 앞, 양수면 b가 앞이 됨. 
+    	
+    	// 2. 순위 결정 (점수가 앞 사람과 같으면, 순위 유지)
+    	StringBuilder sb = new StringBuilder("/END");
+    	int rank = 0;
+    	for (int i = 0; i < list.size(); i++) {
+    		Map.Entry<String, Integer> e = list.get(i);
+    		if (i == 0 || !e.getValue().equals(list.get(i - 1).getValue())) {
+    			rank = i + 1;
+    		}
+    		sb.append(" ").append(rank).append(":").append(e.getKey()).append(":").append(e.getValue());
+    	}
+    	// 3. 대기 상태로 변경 후 전송
+    	gameRunning = false; // 이 이후로 다시 /READY가 가능해짐
+    	broadcast(sb.toString());
+    }
+    
 	// [12주차 추가] 서버 종료 : 종료 버튼에서 호출
 	// 1. running == false -> 일부러 끈 것이라고 표시"
 	// 2. ServerSocket 닫기 -> main의 accept()가 깨어나서 종료
@@ -258,6 +375,10 @@ public class ServerMain {
 					// --------- 검사 조건 통과 -> 등록 ---------- //
 					clients.put(name, this); // 접속자 목록에 자기 자신 객체 추가
 					joined = true; // 접속 완료 표시
+					if (gameRunning)
+					{
+						scores.putIfAbsent(name, 0); // [13주차 추가] 게임 진행 도중에 입장한 유저 -> 0점으로 점수판에 추가
+					}
 					send("/JOIN_OK " + name); // 자신에게만 보냄 -> 승인 완료
 					players(); // 전체에게 접속자 명단 broadcast
 					broadcast("/NOTICE " + name + " 님이 입장했습니다.");
@@ -378,14 +499,14 @@ public class ServerMain {
 		// [12주차 추가] /READY: 모두 준비하면 라운드 시작
 		void handleReady() {
 			synchronized (ServerMain.class) {
-				if (drawer != null) { // 이미 라운드 진행 중인 경우
+				if (gameRunning) { // [13주차 변경] 결과 화면 중에도 막는 걸로
 					send("/ERROR ALREADY_PLAYING");
 					return;
 				}
 				ready.add(name);
 				broadcast("/NOTICE " + name + " 님이 준비했습니다.");
 				if (clients.size() >= 2 && ready.size() == clients.size()) { // 2명 이상 + 전원 준비 시 시작 가능
-					startRound();
+					startGame(); // [13주차 변경] startRound -> startGame
 				}
 			}
 		}
