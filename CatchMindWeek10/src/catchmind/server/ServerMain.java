@@ -10,6 +10,8 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
+import java.nio.file.*;
+
 public class ServerMain {
 	// static final 상수들 정의 -> 이거 필요하면 쓰세요
 	private static final int PORT = 5000;
@@ -38,8 +40,8 @@ public class ServerMain {
 	private static volatile boolean running = true; // false가 되면, 종료 버튼으로 끈 것
 
 	// [12주차 추가] 게임 상태 -> clients처럼 반드시 syncronized(ServerMain.class)안에서만 사용
-	private static final String[] WORDS = { "사과", "고양이", "자전거", "우산", "기차" };
-	private static final int ROUND_SECONDS = 60; // 테스트용이라, 임시로 10으로 설정 (실제는 60으로 세팅할 것)
+	private static final List<String> WORDS = new ArrayList<>();
+	private static final int ROUND_SECONDS = 60; // 한 라운드는 60초. 테스트 시나 밸런스 조절 시에 변경하면 됨
 	private static final Set<String> ready = new HashSet<>(); // 준비한 사람 닉네임
 	private static int currentRound = 0;  // 현재 라운드 번호
 	private static String drawer = null;  // 출제자 (null이면 대기 중)
@@ -58,6 +60,15 @@ public class ServerMain {
 	
 	public static void main(String[] args) throws IOException {
 		try (ServerSocket ss = new ServerSocket(PORT)) {
+			// [13주차 추가] 제시어 읽기 : 한글 2~10자 단어들
+			for (String line : Files.readAllLines(Path.of("words.txt"))) {
+				String w = line.trim();
+				if (w.matches("[가-힣]{2,10}") && !WORDS.contains(w)) {
+					WORDS.add(w);
+				}
+			}
+			System.out.println("제시어 " + WORDS.size() + "개");
+			
 			server = ss; // 필드에 보관 -> shutdown()이 닫을 수 있게
 			SwingUtilities.invokeLater(() -> createControlWindow()); // 제어 창 -> EDT에서 생성
 			System.out.println("CatchCatch server: TCP " + PORT);
@@ -130,6 +141,7 @@ public class ServerMain {
 			drawerOrder.add(n);
 		}
 		Collections.shuffle(drawerOrder); // 출제 순서는 무작위로
+		Collections.shuffle(WORDS); // 제시어도 무작위로
 		orderIndex = 0; 
 		currentRound = 0; // 매 게임마다 1라운드부터 다시 시작
 		gameRunning = true;
@@ -155,13 +167,12 @@ public class ServerMain {
 	
 	// [12주차 추가] 라운드 시작
 	private static void startRound() {
-		Random random = new Random();
 		drawer = nextDrawer(); // 출제자는 순서대로(어짜피 shuffle()로 섞으므로, 출제자 순서는 시작 시점에 랜덤으로 결정됨)
 		if (drawer == null) { // 모두 한 번씩 출제한 경우 -> 게임 종료
 			endGame(); 
 			return;
 		}
-		word = WORDS[random.nextInt(WORDS.length)]; // 제시어 랜덤 선정
+		word = WORDS.get(currentRound); // [13주차 변경] 단어를 섞인 목록에서 순서대로 가져옴 -> 한 게임 안에선 중복 단어 등장 x
 		currentRound++;
 		// ready.clear(); // 다음 라운드 준비를 위해 준비 상태 초기화 -> [13주차 변경] startGame()에서 한 번만 비우고, 라운드마다 ready 안받으므로 필요 없음
 		
