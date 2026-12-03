@@ -5,6 +5,11 @@ import java.awt.event.*;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.net.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.*;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
@@ -12,14 +17,20 @@ import javax.sound.sampled.Clip;
 import javax.sound.sampled.LineUnavailableException;
 import javax.swing.*;
 import javax.swing.border.*;
+import javax.swing.table.DefaultTableModel;
 
 /** 임규민 담당: 기본 화면, 로컬 그림판, TCP 접속과 채팅. */
 public class ClientMain extends JFrame {
     private static final int SERVER_PORT = 5000;
     private int round;
+    private int scoreRound = -1;
+    private boolean matchFinished;
+    private final Map<String, Integer> scores = new LinkedHashMap<>();
+    private RoundResult lastResult;
     private int playerCount;
     private boolean readySubmitted;
     private boolean active;
+    private String drawerName;
     private long roundDeadline;
     private final Timer roundClock = new Timer(200, e -> updateCountdown());
     private final JButton readyButton = new JButton("준비");
@@ -36,6 +47,16 @@ public class ClientMain extends JFrame {
     private static final Color NAVY = new Color(21, 52, 109);
     private static final Color BLUE = new Color(45, 126, 204);
     private static final Color PALE = new Color(218, 240, 255);
+    private static final Color RESULT_NAVY = new Color(14, 31, 79);
+    private static final Color RESULT_BLUE = new Color(22, 52, 109);
+    private static final Color RESULT_ROW = new Color(43, 78, 147);
+    private static final Color RESULT_BORDER = new Color(93, 145, 215);
+    private static final Color RESULT_INK = new Color(245, 249, 255);
+    private static final Color RESULT_MUTED = new Color(198, 224, 255);
+    private static final Color RESULT_CYAN = new Color(146, 235, 255);
+    private static final Color RESULT_GOLD = new Color(255, 224, 110);
+    private static final Color RESULT_PINK = new Color(255, 170, 197);
+    private static final Color RESULT_LAVENDER = new Color(196, 213, 255);
     private final JTextField host = new JTextField("127.0.0.1", 10);
     private final JTextField nickname = new JTextField("규민", 7);
     private final JButton connect = new JButton("접속하기");
@@ -45,6 +66,21 @@ public class ClientMain extends JFrame {
     private final JButton send = new JButton("보내기");
     private final JLabel[] names = new JLabel[4];
     private final JLabel[] badges = new JLabel[4];
+    private final JLabel[] scoreLabels = new JLabel[4];
+    private final CardLayout viewLayout = new CardLayout();
+    private final JPanel views = new JPanel(viewLayout);
+    private final JButton resultButton = new JButton("결과 보기");
+    private final JLabel resultHeading = new JLabel("라운드 결과");
+    private final JLabel resultSummary = new JLabel();
+    private final JLabel resultScoreStatus = new JLabel("서버 점수 대기 중");
+    private final JLabel resultAnswer = new JLabel();
+    private final JPanel standingRows = new JPanel();
+    private final DefaultTableModel resultTable = new DefaultTableModel(new String[]{"순위", "참가자", "누적 점수"}, 0) {
+        @Override
+        public boolean isCellEditable(int row, int column) {
+            return false;
+        }
+    };
     private final Board board = new Board();
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private volatile Socket socket;
@@ -150,13 +186,18 @@ public class ClientMain extends JFrame {
         inputRows.add(guesses);
         inputRows.add(entry);
         conversation.add(inputRows, BorderLayout.SOUTH);
-        center.add(conversation, BorderLayout.SOUTH); root.add(center);
+        center.add(conversation, BorderLayout.SOUTH);
+        views.setOpaque(false); // 배경 안칠함(가시성 확보)
+        views.add(center, "board");
+        views.add(createResultView(), "results");
+        root.add(views);
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
         footer.setOpaque(false);
         game.setForeground(Color.WHITE);
         sound.setOpaque(false);
         sound.setForeground(Color.WHITE);
         footer.add(sound);
+        footer.add(resultButton);
         footer.add(game);
         root.add(footer, BorderLayout.SOUTH);
         readyButton.setEnabled(false);
@@ -180,10 +221,201 @@ public class ClientMain extends JFrame {
                 usableScreen.y + (usableScreen.height - getHeight()) / 2);
     }
 
+    private JPanel createResultView() {
+        JPanel panel = new Surface(new BorderLayout(0, 12), RESULT_BLUE, RESULT_BORDER, 22);
+        panel.setBorder(new EmptyBorder(14, 16, 13, 16));
+        JPanel hero = new Surface(new BorderLayout(15, 0), new Color(35, 93, 169), new Color(105, 182, 239), 18);
+        hero.setBorder(new EmptyBorder(12, 15, 12, 15));
+        hero.add(new Trophy(), BorderLayout.WEST);
+        resultHeading.setFont(font(23, true));
+        resultHeading.setForeground(RESULT_INK);
+        resultSummary.setFont(font(13, true));
+        resultSummary.setForeground(RESULT_CYAN);
+        resultAnswer.setFont(font(17, true));
+        resultAnswer.setForeground(RESULT_GOLD);
+        JPanel labels = new JPanel(new GridLayout(3, 1, 0, 2));
+        labels.setOpaque(false);
+        labels.add(resultHeading);
+        labels.add(resultSummary);
+        labels.add(resultAnswer);
+        hero.add(labels, BorderLayout.CENTER);
+        panel.add(hero, BorderLayout.NORTH);
+
+        JPanel standings = new JPanel(new BorderLayout(0, 8));
+        standings.setOpaque(false);
+        JPanel rowHeader = new JPanel(new BorderLayout(5, 0));
+        rowHeader.setOpaque(false);
+        rowHeader.setBorder(new EmptyBorder(0, 4, 0, 4));
+        rowHeader.add(label("리더보드", 16, RESULT_INK, true), BorderLayout.WEST);
+        resultScoreStatus.setFont(font(11, false));
+        resultScoreStatus.setForeground(RESULT_MUTED);
+        rowHeader.add(resultScoreStatus, BorderLayout.EAST);
+        standings.add(rowHeader, BorderLayout.NORTH);
+        standingRows.setLayout(new BoxLayout(standingRows, BoxLayout.Y_AXIS));
+        standingRows.setOpaque(false);
+        JScrollPane scroll = new JScrollPane(standingRows, JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        scroll.setBorder(new EmptyBorder(0, 0, 0, 0));
+        scroll.setOpaque(false);
+        scroll.getViewport().setOpaque(false);
+        scroll.getVerticalScrollBar().setUnitIncrement(24);
+        scroll.setPreferredSize(new Dimension(380, 228));
+        standings.add(scroll, BorderLayout.CENTER);
+        panel.add(standings, BorderLayout.CENTER);
+        resultTable.addTableModelListener(e -> refreshStandings());
+
+        JButton back = resultBackButton();
+        back.addActionListener(e -> viewLayout.show(views, "board"));
+        JPanel actions = new JPanel(new BorderLayout(8, 0));
+        actions.setOpaque(false);
+        JPanel rules = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 7));
+        rules.setOpaque(false);
+        rules.add(label("정답 +100, +70, +40", 12, RESULT_CYAN, true)); // 점수 입력을 빨리 한 순서대로 1등, 2등, 3등 순서로 점수 차등 부여
+        rules.add(label("오답 -10", 12, RESULT_PINK, true));
+        rules.setToolTipText("점수 계산과 반영은 서버에서 처리합니다.");
+        actions.add(rules, BorderLayout.CENTER);
+        actions.add(back, BorderLayout.EAST);
+        panel.add(actions, BorderLayout.SOUTH);
+        resultButton.setEnabled(false);
+        resultButton.addActionListener(e -> viewLayout.show(views, "results"));
+        JPanel backdrop = new JPanel(new BorderLayout());
+        backdrop.setBackground(ClientMain.BLUE);
+        backdrop.add(panel);
+        return backdrop;
+    }
+
+    private void refreshStandings() {
+        standingRows.removeAll();
+        if (resultTable.getRowCount() == 0) {
+            List<String> players = lastResult == null ? playerNames() : lastResult.players();
+            players.forEach(name -> addStandingRow(null, name, null));
+        } else {
+            for (int i = 0; i < resultTable.getRowCount(); i++) {
+                Object place = resultTable.getValueAt(i, 0);
+                addStandingRow(place instanceof Integer rank ? rank : null,
+                        (String) resultTable.getValueAt(i, 1), (Integer) resultTable.getValueAt(i, 2));
+            }
+        }
+        standingRows.revalidate();
+        standingRows.repaint();
+    }
+
+    private void addStandingRow(Integer place, String name, Integer points) {
+        boolean champion = Integer.valueOf(1).equals(place);
+        Color accent = champion ? RESULT_GOLD : (place == null ? RESULT_MUTED : RESULT_LAVENDER);
+        JPanel row = new Surface(new BorderLayout(12, 0), champion ? new Color(63, 94, 154) : RESULT_ROW,
+                champion ? new Color(238, 184, 85) : RESULT_BORDER, 15);
+        row.setBorder(new EmptyBorder(7, 10, 7, 12));
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 49));
+        row.setPreferredSize(new Dimension(350, 49));
+        JPanel rank = new Surface(new BorderLayout(), RESULT_NAVY, null, 10);
+        rank.setPreferredSize(new Dimension(38, 32));
+        JLabel badge = label(place == null ? "—" : String.valueOf(place), 18, accent, true);
+        badge.setHorizontalAlignment(SwingConstants.CENTER);
+        rank.add(badge);
+        row.add(rank, BorderLayout.WEST);
+        row.add(label(name, 16, RESULT_INK, true), BorderLayout.CENTER);
+        JLabel total = points == null ? label("점수 대기", 12, RESULT_MUTED, false)
+                : label(String.format("%,d점", points), 17, points < 0 ? RESULT_PINK : (champion ? RESULT_GOLD : RESULT_CYAN), true);
+        row.add(total, BorderLayout.EAST);
+        standingRows.add(row);
+        standingRows.add(Box.createVerticalStrut(6));
+    }
+
     private JPanel box() {
         JPanel panel = new JPanel(); panel.setBackground(PALE);
         panel.setBorder(new CompoundBorder(new LineBorder(NAVY, 3, true), new EmptyBorder(10,10,10,10)));
         return panel;
+    }
+
+    private static Font font(int size, boolean bold) {
+        return new Font("Malgun Gothic", bold ? Font.BOLD : Font.PLAIN, size);
+    }
+
+    private static JLabel label(String text, int size, Color color, boolean bold) {
+        JLabel label = new JLabel(text);
+        label.setFont(font(size, bold));
+        label.setForeground(color);
+        return label;
+    }
+
+    private static JButton resultBackButton() {
+        JButton button = new JButton("게임 화면") {
+            @Override protected void paintComponent(Graphics graphics) {
+                Graphics2D g = (Graphics2D) graphics.create();
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                Color fill = isEnabled() ? RESULT_CYAN : RESULT_BLUE;
+                if (isEnabled() && getModel().isPressed()) fill = fill.darker();
+                else if (isEnabled() && getModel().isRollover()) fill = fill.brighter();
+                g.setColor(fill);
+                g.fillRoundRect(0, 0, getWidth(), getHeight(), 12, 12);
+                g.setColor(hasFocus() ? RESULT_LAVENDER : RESULT_BORDER);
+                g.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 12, 12);
+                g.setFont(getFont());
+                g.setColor(isEnabled() ? RESULT_NAVY : RESULT_MUTED);
+                FontMetrics metrics = g.getFontMetrics();
+                g.drawString(getText(), (getWidth() - metrics.stringWidth(getText())) / 2,
+                        (getHeight() - metrics.getHeight()) / 2 + metrics.getAscent());
+                g.dispose();
+            }
+        };
+        button.setOpaque(false);
+        button.setContentAreaFilled(false);
+        button.setFont(font(12, true));
+        button.setBorder(new EmptyBorder(6, 12, 6, 12));
+        button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        button.setRolloverEnabled(true);
+        return button;
+    }
+
+    private static final class Surface extends JPanel {
+        private final Color fill;
+        private final Color outline;
+        private final int radius;
+
+        Surface(LayoutManager layout, Color fill, Color outline, int radius) {
+            super(layout);
+            this.fill = fill;
+            this.outline = outline;
+            this.radius = radius;
+            setOpaque(false);
+        }
+
+        @Override protected void paintComponent(Graphics graphics) {
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setColor(fill);
+            g.fillRoundRect(0, 0, getWidth(), getHeight(), radius, radius);
+            if (outline != null) {
+                g.setColor(outline);
+                g.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, radius, radius);
+            }
+            g.dispose();
+        }
+    }
+
+    private static final class Trophy extends JComponent {
+        Trophy() {
+            setPreferredSize(new Dimension(68, 68));
+        }
+
+        @Override protected void paintComponent(Graphics graphics) {
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int size = Math.min(getWidth(), getHeight());
+            g.translate((getWidth() - size) / 2.0, (getHeight() - size) / 2.0);
+            g.scale(size / 64.0, size / 64.0);
+            g.setColor(RESULT_GOLD);
+            g.fillRoundRect(3, 3, 58, 58, 23, 23);
+            g.setColor(RESULT_NAVY);
+            g.setStroke(new BasicStroke(3.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.drawRoundRect(13, 17, 38, 18, 9, 9);
+            g.fillRoundRect(20, 13, 24, 27, 11, 11);
+            g.fillRect(30, 37, 4, 10);
+            g.fillRoundRect(23, 46, 18, 5, 4, 4);
+            g.dispose();
+        }
     }
 
     private JPanel playerColumn(int start) {
@@ -210,7 +442,15 @@ public class ClientMain extends JFrame {
             };
             avatar.setOpaque(false); card.add(avatar);
             badges[i] = new JLabel("참가 대기", SwingConstants.CENTER);
-            card.add(badges[i], BorderLayout.SOUTH); column.add(card);
+            scoreLabels[i] = new JLabel(" ", SwingConstants.CENTER);
+            scoreLabels[i].setFont(new Font("SansSerif", Font.BOLD, 16));
+            scoreLabels[i].setForeground(NAVY);
+            JPanel details = new JPanel(new GridLayout(2, 1, 0, 2));
+            details.setOpaque(false);
+            details.add(badges[i]);
+            details.add(scoreLabels[i]);
+            card.add(details, BorderLayout.SOUTH);
+            column.add(card);
         }
         return column;
     }
@@ -234,6 +474,8 @@ public class ClientMain extends JFrame {
                 if (!response.startsWith("/JOIN_OK ")) throw new IOException(response);
                 s.setSoTimeout(0); socket = s; out = writer;
                 SwingUtilities.invokeLater(() -> {
+                    chat.setText("");
+                    input.setText("");
                     status.setText("접속 완료 · " + name); input.setEnabled(true); send.setEnabled(true);
                     input.requestFocusInWindow();
                 });
@@ -273,34 +515,58 @@ public class ClientMain extends JFrame {
                 readySubmitted = false;
             }
             playerCount = users.length;
-            for (int i=0; i<4; i++) {
+            for (int i = 0; i < names.length; i++) {
                 names[i].setText(i < users.length ? users[i] : "빈 자리");
-                badges[i].setText(i < users.length ? "접속 중" : "참가 대기");
             }
+            updatePlayerBadges();
+            updateScoreCards();
+            refreshStandings();
             updateReadyButton();
         } else {
-            String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
+            String me = nickname.getText().trim();
+            if (message.startsWith("/NOTICE " + me + " 님 정답!")) {
+            	setGuessingAllowed(false, "정답!"); // 맞혔으면 입력칸 끄기
+            } else if (message.startsWith("/NOTICE " + me + " 님 오답!")) {
+            	guessHint.setText("오답!"); // 다시 시도할 수 있게 입력칸은 그대로
+            }
+        	
+        	String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
                     : message.startsWith("/NOTICE ") ? "[안내] " + message.substring(8) : message;
             chat.append(text + "\n"); chat.setCaretPosition(chat.getDocument().getLength());
         }
     }
 
     private boolean handleRound(String message) {
+        if (message.equals("/SCORE") || message.startsWith("/SCORE ")) {
+            handleScores(message);
+            return true;
+        }
+        if (message.equals("/RANK") || message.startsWith("/RANK ")) {
+            handleRanking(message);
+            return true;
+        }
         String[] p = message.split(" ", 5);
         switch (p[0]) {
             case "/START" -> {
                 if (p.length != 4) return true;
                 int id = Integer.parseInt(p[1]);
                 int seconds = Integer.parseInt(p[3]);
-                if (id <= round || seconds <= 0) return true;
+                if (id <= 0 || seconds <= 0 || (id <= round && !(matchFinished && id == 1))) return true;
+                if (matchFinished) {
+                    resetScores();
+                }
                 answerTimer.stop();
                 board.hideResult();
+                viewLayout.show(views, "board");
                 round = id;
                 active = true;
+                drawerName = p[2];
                 readySubmitted = false;
                 updateReadyButton();
                 board.clear();
-                setDrawingAllowed(nickname.getText().trim().equals(p[2]));
+                updateScoreCards();
+                updatePlayerBadges();
+                setDrawingAllowed(nickname.getText().trim().equals(drawerName));
                 setGuessingAllowed(!board.drawingAllowed, board.drawingAllowed ? "출제 중" : " ");
                 if (!board.drawingAllowed) guessInput.requestFocusInWindow();
                 game.setText(round + "라운드 · 출제자 " + p[2]);
@@ -324,6 +590,9 @@ public class ClientMain extends JFrame {
                 String answer = resultParts[3];
                 boolean correct = !winner.equals("-");
                 String result = correct ? winner + " 정답!" : "시간 초과";
+                Map<String, Integer> roundScores = scoreRound == round ? scores : Map.of();
+                lastResult = new RoundResult(round, result, answer, playerNames(), roundScores);
+                updateRoundResult();
                 status.setText(round + "라운드 종료 · " + result);
                 showPrompt("정답", answer, true);
                 answerTimer.restart();
@@ -348,7 +617,7 @@ public class ClientMain extends JFrame {
                         status.setText("라운드가 끝난 뒤 준비할 수 있어요.");
                     }
                     case "INVALID_CHAT" -> status.setText("한 줄에 1~200자로 입력하세요.");
-                    case "ANSWER_LEAK" -> status.setText("출제자는 채팅으로 정답을 보낼 수 없어요.");
+                    case "ANSWER_LEAK" -> status.setText("정답은 채팅으로 보낼 수 없어요.");
                     case "UNKNOWN_COMMAND" -> {
                         if (!readySubmitted || active) return false;
                         readySubmitted = false;
@@ -363,10 +632,135 @@ public class ClientMain extends JFrame {
         return true;
     }
 
+    // 점수는 서버가 확정한 전체 스냅샷으로만 갱신한다.
+    private void handleScores(String message) {
+        String[] parts = message.split(" ");
+        if (matchFinished || parts.length < 4 || parts.length % 2 != 0) return;
+        int receivedRound = Integer.parseInt(parts[1]);
+        boolean current = receivedRound == round;
+        boolean forLastResult = lastResult != null && lastResult.number() == receivedRound;
+        if (!current && !(forLastResult && lastResult.points().isEmpty())) return;
+        Map<String, Integer> received = new LinkedHashMap<>();
+        for (int i = 2; i < parts.length; i += 2) {
+            int points = Integer.parseInt(parts[i + 1]);
+            if (!validScoreName(parts[i]) || received.putIfAbsent(parts[i], points) != null) return;
+        }
+        if (current) {
+            scores.clear();
+            scores.putAll(received);
+            scoreRound = receivedRound;
+            updateScoreCards();
+        }
+        if (forLastResult) {
+            lastResult = new RoundResult(lastResult.number(), lastResult.outcome(), lastResult.answer(),
+                    lastResult.players(), received);
+            updateRoundResult();
+        }
+    }
+
+    // 최종 /RESULT 이후 /RANK 라운드 순위 닉네임 점수 [순위 닉네임 점수 ...]
+    private void handleRanking(String message) {
+        String[] parts = message.split(" ");
+        if (matchFinished || active || parts.length < 5 || (parts.length - 2) % 3 != 0
+                || Integer.parseInt(parts[1]) != round) return;
+        Map<String, Integer> finalScores = new LinkedHashMap<>();
+        java.util.List<String> champions = new java.util.ArrayList<>();
+        Object[][] rows = new Object[(parts.length - 2) / 3][3];
+        for (int i = 2, row = 0; i < parts.length; i += 3, row++) {
+            int position = Integer.parseInt(parts[i]);
+            int points = Integer.parseInt(parts[i + 2]);
+            String name = parts[i + 1];
+            if (position < 1 || position > rows.length || !validScoreName(name)
+                    || finalScores.putIfAbsent(name, points) != null) return;
+            rows[row] = new Object[]{position, name, points};
+            if (position == 1) champions.add(name);
+        }
+        scores.clear();
+        scores.putAll(finalScores);
+        scoreRound = round;
+        matchFinished = true;
+        resultHeading.setText("최종 순위");
+        if (!champions.isEmpty()) {
+            resultSummary.setText((champions.size() > 1 ? "공동 우승 · " : "우승 · ") + String.join(", ", champions));
+        }
+        resultAnswer.setText(lastResult != null && 
+        		lastResult.number() == round ? round + "라운드 종료 · 정답 " + lastResult.answer() : "게임 종료");
+        resultScoreStatus.setText("서버 확정 결과");
+        resultTable.setRowCount(0);
+        for (Object[] row : rows) resultTable.addRow(row);
+        updateScoreCards();
+        viewLayout.show(views, "results");
+        resultButton.setEnabled(true); // 게임이 끝나면 준비 버튼 켜기
+        updateReadyButton(); // 게임 종료 후에도 다시 준비 가능
+    }
+
+    private static boolean validScoreName(String name) {
+        return name.matches("[가-힣a-zA-Z0-9_]{1,12}");
+    }
+
+    private void updateScoreCards() {
+        for (int i = 0; i < scoreLabels.length; i++) {
+            Integer points = scores.get(names[i].getText());
+            scoreLabels[i].setText(i >= playerCount ? " " : (points == null ? "— 점" : points + "점"));
+        }
+    }
+
+    private List<String> playerNames() {
+        List<String> players = new ArrayList<>();
+        for (int i = 0; i < playerCount && i < names.length; i++) players.add(names[i].getText());
+        return players;
+    }
+
+    private void updatePlayerBadges() {
+        for (int i = 0; i < badges.length; i++) {
+            if (i >= playerCount) badges[i].setText("참가 대기");
+            else if (!active) badges[i].setText("접속 중");
+            else badges[i].setText(names[i].getText().equals(drawerName) ? "출제자" : "참가 중");
+        }
+    }
+
+    private void updateRoundResult() {
+        if (lastResult == null || matchFinished) return;
+        resultButton.setEnabled(true);
+        resultHeading.setText(lastResult.number() + "라운드 결과");
+        resultSummary.setText(lastResult.outcome());
+        resultAnswer.setText("정답  " + lastResult.answer());
+        resultScoreStatus.setText(lastResult.points().isEmpty()
+                ? "이번 라운드 점수 수신 대기 중" : "서버 확정 누적 점수");
+        resultTable.setRowCount(0);
+        var sorted = lastResult.points().entrySet().stream()
+                .sorted(Map.Entry.<String, Integer>comparingByValue().reversed()).toList();
+        int place = 0;
+        for (int i = 0; i < sorted.size(); i++) {
+            var entry = sorted.get(i);
+            if (i == 0 || !entry.getValue().equals(sorted.get(i - 1).getValue())) place = i + 1;
+            resultTable.addRow(new Object[]{place, entry.getKey(), entry.getValue()});
+        }
+        refreshStandings();
+    }
+
+    private void resetScores() {
+        scores.clear();
+        scoreRound = -1;
+        lastResult = null;
+        matchFinished = false;
+        resultButton.setEnabled(false);
+        resultTable.setRowCount(0);
+    }
+
+    private record RoundResult(int number, String outcome, String answer, List<String> players,
+                               Map<String, Integer> points) {
+        RoundResult {
+            players = List.copyOf(players);
+            points = Collections.unmodifiableMap(new LinkedHashMap<>(points));
+        }
+    }
+
     private void updateReadyButton() {
+    	boolean playing = active || (round > 0 && !matchFinished);
         readyButton.setText(readySubmitted ? "준비 완료" : "준비");
-        readyButton.setEnabled(out != null && !active && !readySubmitted && playerCount >= 2);
-        if (out == null || active) return;
+        readyButton.setEnabled(out != null && !playing && !readySubmitted && playerCount >= 2);
+        if (out == null || playing) return;
         if (playerCount < 2) game.setText("다른 참가자를 기다리는 중");
         else game.setText(readySubmitted ? "다른 참가자의 준비를 기다리는 중" : "모두 준비하면 자동 시작");
     }
@@ -379,9 +773,11 @@ public class ClientMain extends JFrame {
 
     private void endRound() {
         active = false;
+        drawerName = null;
         roundClock.stop();
         setDrawingAllowed(false);
         setGuessingAllowed(false, "라운드 종료");
+        updatePlayerBadges();
         updateReadyButton();
     }
 
@@ -414,7 +810,7 @@ public class ClientMain extends JFrame {
         }
         guessInput.setText("");
         guessHint.setText("제출했어요");
-        sendRaw("/CHAT " + answer);
+        sendRaw("/GUESS " + answer);
         guessInput.requestFocusInWindow();
     }
 
@@ -448,9 +844,12 @@ public class ClientMain extends JFrame {
         answerTimer.stop();
         roundClock.stop();
         board.hideResult();
+        resetScores();
+        viewLayout.show(views, "board");
         setGuessingAllowed(false, "라운드 대기 중");
         round = 0;
         active = false;
+        drawerName = null;
         setDrawingAllowed(false);
         readySubmitted = false;
         updateReadyButton();
