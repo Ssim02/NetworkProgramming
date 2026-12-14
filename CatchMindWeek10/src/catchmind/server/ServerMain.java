@@ -113,9 +113,9 @@ public class ServerMain {
 	// - 클라이언트가 서버에서 돌려받은 선만 화면에 그리므로, 보낸 사람에게도 보내야 함
 	// - broadcast()와 달리 콘솔에 출력하지 않음 (/DRAW가 너무 많이 와서)
 	private static synchronized void broadcastDraw(String message) {
-	        for (Client client : clients.values()) {
-	                client.send(message);
-	        }
+		for (Client client : clients.values()) {
+			client.send(message);
+		}
 	}
 
 	// keyset()으로 명단에서 닉네임만 꺼내고, 이걸 broadcast함
@@ -235,7 +235,11 @@ public class ServerMain {
 		// 2. 결과 + 점수 전송 (RESULT 다음에 바로 SCORE)
 		broadcast("/RESULT " + currentRound + " " + winner + " " + word);
 		sendScore();
+		closeRound();
+	}
 
+	// [14주차 주차] 라운드 정리 + 3초 뒤 다음 라운드 (정상 종료, 중단 두 경우 모두 사용)
+	private static void closeRound() {
 		// 3. 라운드 상태 초기화
 		drawer = null;
 		word = null;
@@ -264,6 +268,35 @@ public class ServerMain {
 		}, "next-round-" + finishedRound);
 		next.setDaemon(true);
 		next.start();
+	}
+
+	// [14주차 추가] 출제자를 뺀 전원이 맞혔는지
+	private static boolean allSolved() {
+		for (String n : clients.keySet()) {
+			if (!n.equals(drawer) && !solved.contains(n)) {
+				return false; // 아직 못 맞힌 사람이 존재
+			}
+		}
+		return true;
+	}
+
+	// [14주차 추가] 누가 나간 뒤 게임을 어떻게 할지 결정 (명단에서 지운 다음에 호출)
+	// 반드시 synchronized 안에서
+	private static void handleLeave() {
+		if (!gameRunning || !running) { // 게임 중이 아니거나 서버 종료 중
+			return;
+		}
+		// 1. 출제자가 나갔거나 2명 미만 -> 라운드 중단 (결과 발표 x)
+		if (drawer != null && (!clients.containsKey(drawer) || clients.size() < 2)) {
+			broadcast("/ROUND_ABORT " + currentRound);
+			closeRound();
+		}
+		// 2. 2명 미만 -> 게임 종료, 아니면 남은 사람이 전원 정답인지 확인
+		if (clients.size() < 2) {
+			endGame();
+		} else if (drawer != null && allSolved()) {
+			endRound();
+		}
 	}
 
 	// [13주차 추가] 게임 종료 : 최종 순위 전송 후 대기 상태로
@@ -439,10 +472,11 @@ public class ServerMain {
 			} finally {
 				synchronized (ServerMain.class) {
 					if (joined) { // joined로 실제로 접속했던 사람인지 확인하고, 그 경우에만 접속자 명단에서 지움 (동일 닉네임 퇴장 처리 방지)
-						clients.remove(name);
-						ready.remove(name); // 준비 목록에서 제거
+						clients.remove(name); // 접속자 명단에서 제거
+						ready.clear(); // 누가 나간다면 모두 다시 준비
 						players();
 						broadcast("/NOTICE " + name + " 님이 퇴장했습니다.");
+						handleLeave();
 					}
 				}
 			}
@@ -490,26 +524,26 @@ public class ServerMain {
 				// 받은 문자열을 그대로 넘기지 않고, 검사한 값으로 다시 조립해서 보냄
 				// -> "+5"처럼 parseInt는 통과하지만 모양이 다른 값도 항상 같은 형식으로 정리됨
 				// 색은 대문자로 통일 (ff0000 -> FF0000)
-				broadcastDraw("/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " "
-						+ color.toUpperCase() + " " + stroke);
+				broadcastDraw("/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + color.toUpperCase()
+						+ " " + stroke);
 
 			} catch (NumberFormatException e) {
 				send("/ERROR INVALID_DRAW");
 			}
 		}
-		
+
 		// [14주차 추가] /PEN_DOWN 라운드 x y 색 굵기
 		// 점 = 시작과 끝이 같은 선 -> /DRAW로 바꿔서 handleDraw의 검사를 그대로 사용
 		void handlePenDown(String message) {
-		        String[] p = message.split(" "); // [/PEN_DOWN, 라운드, x, y, 색, 굵기]
-		        if (p.length != 6) {
-		                send("/ERROR INVALID_DRAW");
-		                return;
-		        }
-		        String point = p[2] + " " + p[3];
-		        handleDraw("/DRAW " + p[1] + " " + point + " " + point + " " + p[4] + " " + p[5]);
+			String[] p = message.split(" "); // [/PEN_DOWN, 라운드, x, y, 색, 굵기]
+			if (p.length != 6) {
+				send("/ERROR INVALID_DRAW");
+				return;
+			}
+			String point = p[2] + " " + p[3];
+			handleDraw("/DRAW " + p[1] + " " + point + " " + point + " " + p[4] + " " + p[5]);
 		}
-		
+
 		// /CLEAR 라운드
 		// ex) /CLEAR 1 -> 1라운드 그림판 전체 지우기
 		void handleClear(String message) {
@@ -591,14 +625,12 @@ public class ServerMain {
 				solved.add(name);
 				broadcast("/NOTICE " + name + " 님 정답! (" + solved.size() + "등 +" + point + ")");
 
-				// 4. 아직 못 맞힌 사람이 있으면 점수만 갱신하고 라운드 계속
-				for (String n : clients.keySet()) {
-					if (!n.equals(drawer) && !solved.contains(n)) {
-						sendScore();
-						return;
-					}
+				// 4. 전원 정답이면 라운드 종료, 아니면 점수만 갱신
+				if (allSolved()) {
+					endRound();
+				} else {
+					sendScore();
 				}
-				endRound(); // 전원 정답
 			}
 		}
 
