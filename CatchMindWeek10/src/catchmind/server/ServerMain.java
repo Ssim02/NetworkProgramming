@@ -10,6 +10,13 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
+import java.awt.BasicStroke;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import javax.imageio.ImageIO;
+
 import java.nio.file.*;
 
 public class ServerMain {
@@ -66,6 +73,14 @@ public class ServerMain {
 
 	private static int ink = 0; // 이번 라운드에 남은 횟수
 
+	// [이어말하기 모드 관련 상수]
+	private static final int RELAY_SECONDS = 45; // 한 사람이 그리는 시간
+	private static final BufferedImage canvas = new BufferedImage(BOARD_WIDTH, BOARD_HEIGHT,
+			BufferedImage.TYPE_INT_RGB); // 서버의 그림판
+	private static boolean drawn = false; // 이번 차례에 그린 것이 있는지
+	private static final List<String> pictures = new ArrayList<>(); // 제출된 그림 (PNG -> Base64 문자열), 차례 순서대로
+	private static final int CHUNK = 12000; // 그림을 나누어 보낼 때 한 조각의 글자 수
+
 	public static void main(String[] args) throws IOException {
 		try (ServerSocket ss = new ServerSocket(PORT)) {
 			// [13주차 추가] 제시어 읽기 : 한글 2~10자 단어들
@@ -80,7 +95,7 @@ public class ServerMain {
 				}
 			}
 			System.out.println("제시어 " + WORDS.size() + "개 (난이도 지정 " + LEVELS.size() + "개)");
-			
+
 			server = ss; // 필드에 보관 -> shutdown()이 닫을 수 있게
 			SwingUtilities.invokeLater(() -> createControlWindow()); // 제어 창 -> EDT에서 생성
 			System.out.println("CatchCatch server: TCP " + PORT);
@@ -159,7 +174,63 @@ public class ServerMain {
 		ready.clear(); // 준비 상태 : 게임 시작 시 한 번만 비움
 
 		broadcast("/NOTICE 게임을 시작합니다. 총 " + drawerOrder.size() + "라운드");
-		startRound();
+		if (mode.equals("RELAY")) {
+			pictures.clear(); // 지난 게임의 그림 비우기
+			word = WORDS.get(0); // 첫 사람에게만 보여줄 제시어
+			startRelayTurn();
+		} else {
+			startRound();
+		}
+	}
+
+	// [14주차 추가] 이어말하기 : 서버 그림판을 흰색으로 지우기
+	private static synchronized void clearCanvas() {
+		Graphics2D g = canvas.createGraphics();
+		g.setColor(Color.WHITE);
+		g.fillRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT);
+		g.dispose();
+		drawn = false;
+	}
+
+	// [14주차 추가] 이어말하기 : 서버 그림판에 선 그리기
+	private static synchronized void drawCanvas(int x1, int y1, int x2, int y2, String color, int stroke) {
+		Graphics2D g = canvas.createGraphics();
+		g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+		g.setColor(new Color(Integer.parseInt(color, 16)));
+		g.setStroke(new BasicStroke(stroke, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+		g.drawLine(x1, y1, x2, y2);
+		g.dispose();
+		if (!color.equalsIgnoreCase("FFFFFF")) { // 지우개는 그린 것으로 치지 않음
+			drawn = true;
+		}
+	}
+
+	// [14주차 추가] 이어말하기 : 그림 하나를 여러 조각으로 나누어 전송
+	private static void sendPicture(Client client, int index, String picture) {
+		client.send("/RELAY_PICTURE " + index); // 시작
+		for (int i = 0; i < picture.length(); i += CHUNK) {
+			client.send("/RELAY_DATA " + picture.substring(i, Math.min(i + CHUNK, picture.length())));
+		}
+		client.send("/RELAY_PICTURE_END " + index); // 끝
+	}
+
+	// [14주차 추가] 이어말하기 : 다음 사람 차례 시작
+	private static void startRelayTurn() {
+		drawer = nextDrawer();
+		if (drawer == null) { // 모두 그림 -> 결과 공개
+			return; // 변경 예정
+		}
+		currentRound++;
+		clearCanvas(); // 차례마다 빈 그림판에서 시작
+		// /RELAY_STEP 차례번호 단계 전체단계 이름 DRAW 제한시간
+		broadcast("/RELAY_STEP " + currentRound + " " + currentRound + " " + drawerOrder.size() + " " + drawer
+				+ " DRAW " + RELAY_SECONDS);
+		Client client = clients.get(drawer);
+		if (currentRound == 1) {
+			client.send("/RELAY_PROMPT 1 " + word); // 첫 사람은 제시어를 받음
+		} else {
+			sendPicture(client, 0, pictures.get(pictures.size() - 1)); // 다음 사람부터는 바로 앞 그림만 받음
+		}
 	}
 
 	// [13주차 추가] 출제 순서에서 다음 출제자 선택
@@ -488,8 +559,11 @@ public class ServerMain {
 						handleMode(message.substring(6));
 					} else if (message.equals("/READY")) {
 						handleReady();
-					} else // [!] 이 else 전에 다른 채팅 프로토콜 추가
+					} else if (message.startsWith("/RELAY_FINISH_DRAW ")) { // 이어말하기 그림 제출
+						handleRelayFinish(message);
+					} else {
 						send("/ERROR UNKNOWN_COMMAND");
+					}
 				}
 			} catch (IOException e) { // ---------- 퇴장 처리 ---------------- //
 				System.out.println("Disconnected: " + name);
@@ -548,8 +622,15 @@ public class ServerMain {
 				// 받은 문자열을 그대로 넘기지 않고, 검사한 값으로 다시 조립해서 보냄
 				// -> "+5"처럼 parseInt는 통과하지만 모양이 다른 값도 항상 같은 형식으로 정리됨
 				// 색은 대문자로 통일 (ff0000 -> FF0000)
-				broadcastDraw("/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + color.toUpperCase()
-						+ " " + stroke);
+				String line = "/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + color.toUpperCase()
+						+ " " + stroke;
+
+				if (mode.equals("RELAY")) { // 이어말하기 : 서버 그림판에 남기고, 그린 사람에게만 보냄
+					drawCanvas(x1, y1, x2, y2, color, stroke);
+					send(line);
+				} else {
+					broadcastDraw(line);
+				}
 
 			} catch (NumberFormatException e) {
 				send("/ERROR INVALID_DRAW");
@@ -593,6 +674,11 @@ public class ServerMain {
 					send("/ERROR NOT_DRAWER");
 					return;
 				}
+				if (mode.equals("RELAY")) { // 이어말하기 : 서버 그림판도 지우고, 그린 사람에게만 보냄
+					clearCanvas();
+					send("/CLEAR " + round);
+					return;
+				}
 				// 보낸 사람은 버튼을 누를 때 이미 지웠으므로, 나머지에게만 전달
 				broadcastDraw("/CLEAR " + round);
 				// 누가 지웠는지 전원에게 안내
@@ -609,7 +695,7 @@ public class ServerMain {
 					send("/ERROR MODE_LOCKED");
 					return;
 				}
-				if (!newMode.equals("CLASSIC") && !newMode.equals("INK")) {
+				if (!newMode.equals("CLASSIC") && !newMode.equals("INK") && !newMode.equals("RELAY")) {
 					send("/NOTICE 아직 준비 중인 모드입니다.");
 					return;
 				}
@@ -617,6 +703,30 @@ public class ServerMain {
 				ready.clear(); // 모드가 바뀌면 모두 다시 준비
 				broadcast("/MODE " + mode + " " + host());
 				broadcast("/LOBBY_RESET"); // 클라이언트의 준비 버튼도 초기화
+			}
+		}
+
+		// [14주차 추가] /RELAY_FINISH_DRAW 차례번호 : 그림을 저장하고 다음 차례로
+		void handleRelayFinish(String message) {
+			synchronized (ServerMain.class) {
+				// 이어말하기가 아니거나, 내 차례가 아니거나, 지난 차례의 제출 -> 무시
+				if (!mode.equals("RELAY") || !name.equals(drawer)
+						|| !message.equals("/RELAY_FINISH_DRAW " + currentRound)) {
+					return;
+				}
+				if (!drawn) {
+					send("/ERROR RELAY_EMPTY"); // 빈 그림은 제출 불가
+					return;
+				}
+				try {
+					ByteArrayOutputStream png = new ByteArrayOutputStream();
+					ImageIO.write(canvas, "png", png); // 그림판 -> PNG
+					pictures.add(Base64.getEncoder().encodeToString(png.toByteArray())); // PNG -> 문자열
+				} catch (IOException e) {
+					System.out.println("그림 저장 실패: " + e.getMessage());
+					return;
+				}
+				startRelayTurn();
 			}
 		}
 
