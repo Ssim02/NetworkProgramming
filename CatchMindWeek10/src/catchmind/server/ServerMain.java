@@ -109,20 +109,13 @@ public class ServerMain {
 		// unlock
 	}
 
-	// 보낸 사람 빼고 나머지 전원에게 전송
-	// - 그림은 보낸 사람 화면에 이미 그려져 있음(클라이언트가 먼저 그리고 나서 전송)
-	// 보낸 사람에게 다시 보내면 같은 선을 두번 그리게 되므로 -> 보낸 사람 제외하고 전송
-	// - broadcast()와 똑같이 static synchronized
-	// -> lock target이 TestServer.jclass로 같으므로, 이 메서드가 명단을 도는 동안 다른 스레드가 입장/퇴장으로 명단
-	// 변경 불간으
-	// - broadcast()와 달리 서버 콘솔에 출력하지 않음 (그림 그리기 시 /DRAW가 1초에 수십개씩 오기 때문에, 콘솔에 다
-	// 덮여버려서)
-	private static synchronized void broadcastExcept(Client sender, String message) {
-		for (Client client : clients.values()) {
-			if (client != sender) { // 명단 속 연결이 보낸 사람의 연결인지 확인
-				client.send(message);
-			}
-		}
+	/// [14주차 변경] 그림 메시지를 전원에게 전송 (그린 사람 포함)
+	// - 클라이언트가 서버에서 돌려받은 선만 화면에 그리므로, 보낸 사람에게도 보내야 함
+	// - broadcast()와 달리 콘솔에 출력하지 않음 (/DRAW가 너무 많이 와서)
+	private static synchronized void broadcastDraw(String message) {
+	        for (Client client : clients.values()) {
+	                client.send(message);
+	        }
 	}
 
 	// keyset()으로 명단에서 닉네임만 꺼내고, 이걸 broadcast함
@@ -430,8 +423,12 @@ public class ServerMain {
 					} else if (message.startsWith("/CLEAR")) { // 선 하나 지우기
 						handleClear(message);
 						// broadcast("/CLEAR " + name + ": " + "님이 전체 삭제 하였습니다.");
-					} else if (message.startsWith("/GUESS ")){
-						handleGuess(message.substring(7).trim());
+					} else if (message.startsWith("/GUESS ")) {
+						handleGuess(message);
+					} else if (message.startsWith("/PEN_DOWN ")) { // 그리기 시작 (마우스 누름)
+						handlePenDown(message);
+					} else if (message.startsWith("/PEN_UP ")) { // 그리기 끝 (마우스 뗌)
+						// 할 일 x -> UNKNOWN_COMMAND만 안 나가게 받아 줌
 					} else if (message.equals("/READY")) {
 						handleReady();
 					} else // [!] 이 else 전에 다른 채팅 프로토콜 추가
@@ -493,14 +490,26 @@ public class ServerMain {
 				// 받은 문자열을 그대로 넘기지 않고, 검사한 값으로 다시 조립해서 보냄
 				// -> "+5"처럼 parseInt는 통과하지만 모양이 다른 값도 항상 같은 형식으로 정리됨
 				// 색은 대문자로 통일 (ff0000 -> FF0000)
-				broadcastExcept(this, "/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " "
+				broadcastDraw("/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " "
 						+ color.toUpperCase() + " " + stroke);
 
 			} catch (NumberFormatException e) {
 				send("/ERROR INVALID_DRAW");
 			}
 		}
-
+		
+		// [14주차 추가] /PEN_DOWN 라운드 x y 색 굵기
+		// 점 = 시작과 끝이 같은 선 -> /DRAW로 바꿔서 handleDraw의 검사를 그대로 사용
+		void handlePenDown(String message) {
+		        String[] p = message.split(" "); // [/PEN_DOWN, 라운드, x, y, 색, 굵기]
+		        if (p.length != 6) {
+		                send("/ERROR INVALID_DRAW");
+		                return;
+		        }
+		        String point = p[2] + " " + p[3];
+		        handleDraw("/DRAW " + p[1] + " " + point + " " + point + " " + p[4] + " " + p[5]);
+		}
+		
 		// /CLEAR 라운드
 		// ex) /CLEAR 1 -> 1라운드 그림판 전체 지우기
 		void handleClear(String message) {
@@ -516,7 +525,7 @@ public class ServerMain {
 					return;
 				}
 				// 보낸 사람은 버튼을 누를 때 이미 지웠으므로, 나머지에게만 전달
-				broadcastExcept(this, "/CLEAR " + round);
+				broadcastDraw("/CLEAR " + round);
 				// 누가 지웠는지 전원에게 안내
 				broadcast("/NOTICE " + name + " 님이 그림판을 지웠습니다."); // 안내는 NOTICE 프로토콜로
 			} catch (NumberFormatException e) {
@@ -555,11 +564,18 @@ public class ServerMain {
 			}
 		}
 
-		// [13주차 추가] /GUESS 정답 : 맞히면 순서에 따라 해당 등수 점수, 틀리면 감점
-		void handleGuess(String text) {
+		// [14주차 변경] /GUESS 라운드 정답 : 맞히면 등수 점수, 틀리면 감점
+		void handleGuess(String message) {
+			String[] p = message.split(" ", 3); // [/GUESS, 라운드, 정답]
+			if (p.length != 3) {
+				send("/ERROR INVALID_GUESS");
+				return;
+			}
+			String text = p[2].trim();
 			synchronized (ServerMain.class) {
-				// 1. 라운드 중이 아니거나, 출제자거나, 이미 맞힌 사람 -> 무시
-				if (drawer == null || name.equals(drawer) || solved.contains(name)) {
+				// 1. 라운드 중이 아니거나, 지난 라운드의 답이거나, 출제자거나, 이미 맞힌 사람 -> 무시
+				if (drawer == null || !p[1].equals(String.valueOf(currentRound)) || name.equals(drawer)
+						|| solved.contains(name)) {
 					return;
 				}
 				// 2. 오답 -> 감점 (쓴 내용은 공개하지 않음)
