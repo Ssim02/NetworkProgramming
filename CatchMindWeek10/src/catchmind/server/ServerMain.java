@@ -41,6 +41,7 @@ public class ServerMain {
 
 	// [12주차 추가] 게임 상태 -> clients처럼 반드시 syncronized(ServerMain.class)안에서만 사용
 	private static final List<String> WORDS = new ArrayList<>();
+	private static final Map<String, Integer> LEVELS = new HashMap<>(); // [14주차 추가] 단어 -> 난이도 (1~3)
 	private static final int ROUND_SECONDS = 60; // 한 라운드는 60초. 테스트 시나 밸런스 조절 시에 변경하면 됨
 	private static final Set<String> ready = new HashSet<>(); // 준비한 사람 닉네임
 	private static int currentRound = 0; // 현재 라운드 번호
@@ -61,7 +62,7 @@ public class ServerMain {
 
 	// [14주차 추가] 게임 모드: CLASSIC(기본), INK(제한 붓)
 	private static String mode = "CLASSIC";
-	private static final int INK_LIMIT = 5; // 제한 붓 : 한 라운드에 그을 수 있는 획 수
+	private static final int[] INK_MIN = { 5, 8, 12 }; // 제한 붓 : 한 라운드에 그을 수 있는 획 수. 각각 난이도 1, 2, 3의 최소 획수
 
 	private static int ink = 0; // 이번 라운드에 남은 횟수
 
@@ -69,13 +70,17 @@ public class ServerMain {
 		try (ServerSocket ss = new ServerSocket(PORT)) {
 			// [13주차 추가] 제시어 읽기 : 한글 2~10자 단어들
 			for (String line : Files.readAllLines(Path.of("words.txt"))) {
-				String w = line.trim();
+				String[] p = line.trim().split(" "); // [단어] 또는 [단어, 난이도]
+				String w = p[0];
 				if (w.matches("[가-힣]{2,10}") && !WORDS.contains(w)) {
 					WORDS.add(w);
+					if (p.length == 2) {
+						LEVELS.put(w, Integer.parseInt(p[1]));
+					}
 				}
 			}
-			System.out.println("제시어 " + WORDS.size() + "개");
-
+			System.out.println("제시어 " + WORDS.size() + "개 (난이도 지정 " + LEVELS.size() + "개)");
+			
 			server = ss; // 필드에 보관 -> shutdown()이 닫을 수 있게
 			SwingUtilities.invokeLater(() -> createControlWindow()); // 제어 창 -> EDT에서 생성
 			System.out.println("CatchCatch server: TCP " + PORT);
@@ -185,7 +190,8 @@ public class ServerMain {
 
 		broadcast("/START " + currentRound + " " + drawer + " " + ROUND_SECONDS);
 		if (mode.equals("INK")) { // [14주차 추가] 제한 붓 : 라운드마다 획수를 다시 채움
-			ink = INK_LIMIT;
+			int level = LEVELS.getOrDefault(word, 2); // 난이도가 없으면 보통으로 지정(2)
+			ink = INK_MIN[level - 1] + new Random().nextInt(4); // 최소 획수 + 0~3
 			broadcast("/MISSION " + currentRound + " " + ink);
 		}
 		clients.get(drawer).send("/WORD " + word); // 제시어는 출제자에게만

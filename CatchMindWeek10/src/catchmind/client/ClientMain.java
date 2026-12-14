@@ -43,6 +43,7 @@ public class ClientMain extends JFrame {
     private final Map<Mode, JToggleButton> modeButtons = new LinkedHashMap<>();
     private Mode mode = Mode.CLASSIC;
     private String roomHost;
+    private boolean relayMatch;
     private int relayId;
     private BufferedImage relayReference;
     private JDialog referenceDialog;
@@ -102,6 +103,8 @@ public class ClientMain extends JFrame {
     private final JLabel resultScoreStatus = new JLabel("서버 점수 대기 중");
     private final JLabel resultAnswer = new JLabel();
     private final JPanel standingRows = new JPanel();
+    private final JPanel standings = new JPanel(new BorderLayout(0, 8));
+    private final JPanel scoreRules = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 7));
     private final DefaultTableModel resultTable = new DefaultTableModel(new String[]{"순위", "참가자", "누적 점수"}, 0) {
         @Override
         public boolean isCellEditable(int row, int column) {
@@ -301,7 +304,6 @@ public class ClientMain extends JFrame {
         hero.add(labels, BorderLayout.CENTER);
         panel.add(hero, BorderLayout.NORTH);
 
-        JPanel standings = new JPanel(new BorderLayout(0, 8));
         standings.setOpaque(false);
         JPanel rowHeader = new JPanel(new BorderLayout(5, 0));
         rowHeader.setOpaque(false);
@@ -328,12 +330,11 @@ public class ClientMain extends JFrame {
         back.addActionListener(e -> viewLayout.show(views, "board"));
         JPanel actions = new JPanel(new BorderLayout(8, 0));
         actions.setOpaque(false);
-        JPanel rules = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 7));
-        rules.setOpaque(false);
-        rules.add(label("정답 +100, +70, +40", 12, RESULT_CYAN, true)); // 점수 입력을 빨리 한 순서대로 1등, 2등, 3등 순서로 점수 차등 부여
-        rules.add(label("오답 -10", 12, RESULT_PINK, true));
-        rules.setToolTipText("점수 계산과 반영은 서버에서 처리합니다.");
-        actions.add(rules, BorderLayout.CENTER);
+        scoreRules.setOpaque(false);
+        scoreRules.add(label("정답 +100, +70, +40", 12, RESULT_CYAN, true));
+        scoreRules.add(label("오답 -10", 12, RESULT_PINK, true));
+        scoreRules.setToolTipText("점수 계산과 반영은 서버에서 처리합니다.");
+        actions.add(scoreRules, BorderLayout.CENTER);
         JPanel resultActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         resultActions.setOpaque(false);
         galleryButton.setEnabled(false);
@@ -628,12 +629,12 @@ public class ClientMain extends JFrame {
                 SoundPlayer.play(SoundPlayer.CORRECT);
             }
             if (message.startsWith("/NOTICE " + me + " 님 정답!")) {
-            	setGuessingAllowed(false, "정답!"); // 맞혔으면 입력칸 끄기
+               setGuessingAllowed(false, "정답!"); // 맞혔으면 입력칸 끄기
             } else if (message.startsWith("/NOTICE " + me + " 님 오답!")) {
-            	guessHint.setText("오답!"); // 다시 시도할 수 있게 입력칸은 그대로
+               guessHint.setText("오답!"); // 다시 시도할 수 있게 입력칸은 그대로
             }
-        	
-        	String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
+           
+           String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
                     : message.startsWith("/NOTICE ") ? "[안내] " + message.substring(8) : message;
             chat.append(text + "\n"); chat.setCaretPosition(chat.getDocument().getLength());
         }
@@ -805,7 +806,7 @@ public class ClientMain extends JFrame {
             resultSummary.setText((champions.size() > 1 ? "공동 우승 · " : "우승 · ") + String.join(", ", champions));
         }
         resultAnswer.setText(lastResult != null && 
-        		lastResult.number() == round ? round + "라운드 종료 · 정답 " + lastResult.answer() : "게임 종료");
+              lastResult.number() == round ? round + "라운드 종료 · 정답 " + lastResult.answer() : "게임 종료");
         resultScoreStatus.setText("서버 확정 결과");
         resultTable.setRowCount(0);
         for (Object[] row : rows) resultTable.addRow(row);
@@ -824,6 +825,8 @@ public class ClientMain extends JFrame {
                 if (step.length != 7) return true;
                 if (step[2].equals("1")) {
                     resetScores();
+                    relayMatch = true;
+                    updateScoreCards();
                     round = 0;
                     readySubmitted = false;
                 } else clearRelayTurn();
@@ -921,7 +924,8 @@ public class ClientMain extends JFrame {
                 resultHeading.setText("그림 이어말하기 결과");
                 resultSummary.setText(relayOutcome);
                 resultAnswer.setText("첫 제시어부터 마지막 그림까지 확인해 보세요");
-                resultScoreStatus.setText("이어말하기 기록");
+                standings.setVisible(false);
+                scoreRules.setVisible(false);
                 for (int i = 1; i < relayItems.size(); i++) {
                     RelayItem item = relayItems.get(i);
                     if (item.picture() != null) {
@@ -1029,7 +1033,7 @@ public class ClientMain extends JFrame {
     private void updateScoreCards() {
         for (int i = 0; i < scoreLabels.length; i++) {
             Integer points = scores.get(names[i].getText());
-            scoreLabels[i].setText(i >= playerCount ? " " : (points == null ? "— 점" : points + "점"));
+            scoreLabels[i].setText(relayMatch || i >= playerCount ? " " : (points == null ? "— 점" : points + "점"));
         }
     }
 
@@ -1070,6 +1074,9 @@ public class ClientMain extends JFrame {
 
     private void resetScores() {
         scores.clear();
+        relayMatch = false;
+        standings.setVisible(true);
+        scoreRules.setVisible(true);
         clearRelayTurn();
         relayItems.clear();
         relayResult.setVisible(false);
@@ -1186,6 +1193,8 @@ public class ClientMain extends JFrame {
     private void reset(String reason) {
         answerTimer.stop();
         roundClock.stop();
+        board.canStartStroke = true;
+        inkLabel.setText("");
         board.hideResult();
         resetScores();
         viewLayout.show(views, "board");
@@ -1334,7 +1343,7 @@ public class ClientMain extends JFrame {
         }
         void showInkWarning() {
             if (!"제한 붓".equals(resultTitle) || !resultTimer.isRunning())
-                showCard("제한 붓", "모두 사용했어요", "이번 라운드의 5획을 모두 썼어요", 1400);
+                showCard("제한 붓", "모두 사용했어요", "이번 라운드의 획을 모두 썼어요", 1400);
         }
 
         void showResult(String title, String word, String winner) {
