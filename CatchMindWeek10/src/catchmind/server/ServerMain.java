@@ -59,6 +59,12 @@ public class ServerMain {
 	private static Thread roundTimer = null; // 현재 라운드의 시간 종료 타이머
 	private static final List<String> solved = new ArrayList<>(); // 현재 라운드 정답자 (맞힌 순서로)
 
+	// [14주차 추가] 게임 모드: CLASSIC(기본), INK(제한 붓)
+	private static String mode = "CLASSIC";
+	private static final int INK_LIMIT = 5; // 제한 붓 : 한 라운드에 그을 수 있는 획 수
+
+	private static int ink = 0; // 이번 라운드에 남은 횟수
+
 	public static void main(String[] args) throws IOException {
 		try (ServerSocket ss = new ServerSocket(PORT)) {
 			// [13주차 추가] 제시어 읽기 : 한글 2~10자 단어들
@@ -123,6 +129,12 @@ public class ServerMain {
 	// 접속자에 변동이 생길 때마다 호출해서 명단 재전송
 	private static synchronized void players() {
 		broadcast("/PLAYERS " + String.join(" ", clients.keySet()));
+		broadcast("/MODE " + mode + " " + host()); // 방장이 바뀔 수 있으므로, 같이 전송
+	}
+
+	// [14주차 추가] 방장 = 가장 먼저 들어온 사람 (아무도 없으면 "-")
+	private static String host() {
+		return clients.isEmpty() ? "-" : clients.keySet().iterator().next();
 	}
 
 	// [13주차 추가] 게임 시작 : 점수 초기화 + 출제 순서 만들기 -> 첫 라운드 시작
@@ -172,6 +184,10 @@ public class ServerMain {
 		solved.clear(); // 정답자 목록은 라운드마다 비움
 
 		broadcast("/START " + currentRound + " " + drawer + " " + ROUND_SECONDS);
+		if (mode.equals("INK")) { // [14주차 추가] 제한 붓 : 라운드마다 획수를 다시 채움
+			ink = INK_LIMIT;
+			broadcast("/MISSION " + currentRound + " " + ink);
+		}
 		clients.get(drawer).send("/WORD " + word); // 제시어는 출제자에게만
 		System.out.println("(제시어: " + word + ")"); // 서버 콘솔 확인용
 
@@ -462,6 +478,8 @@ public class ServerMain {
 						handlePenDown(message);
 					} else if (message.startsWith("/PEN_UP ")) { // 그리기 끝 (마우스 뗌)
 						// 할 일 x -> UNKNOWN_COMMAND만 안 나가게 받아 줌
+					} else if (message.startsWith("/MODE ")) { // 게임 모드 변경
+						handleMode(message.substring(6));
 					} else if (message.equals("/READY")) {
 						handleReady();
 					} else // [!] 이 else 전에 다른 채팅 프로토콜 추가
@@ -540,6 +558,17 @@ public class ServerMain {
 				send("/ERROR INVALID_DRAW");
 				return;
 			}
+			// [14주차 추가] 제한 붓 : 획을 시작할 때마다 1획 차감
+			synchronized (ServerMain.class) {
+				if (mode.equals("INK") && name.equals(drawer)) {
+					if (ink == 0) {
+						send("/ERROR INK_EMPTY"); // 다 썼으면 그리지 않고 끝냄
+						return;
+					}
+					ink--;
+					broadcast("/INK " + currentRound + " " + ink);
+				}
+			}
 			String point = p[2] + " " + p[3];
 			handleDraw("/DRAW " + p[1] + " " + point + " " + point + " " + p[4] + " " + p[5]);
 		}
@@ -564,6 +593,24 @@ public class ServerMain {
 				broadcast("/NOTICE " + name + " 님이 그림판을 지웠습니다."); // 안내는 NOTICE 프로토콜로
 			} catch (NumberFormatException e) {
 				send("/ERROR INVALID_CLEAR");
+			}
+		}
+
+		// [14주차 추가] /MODE 모드 : 대기실에서 방장만 변경 가능
+		void handleMode(String newMode) {
+			synchronized (ServerMain.class) {
+				if (gameRunning || !name.equals(host())) {
+					send("/ERROR MODE_LOCKED");
+					return;
+				}
+				if (!newMode.equals("CLASSIC") && !newMode.equals("INK")) {
+					send("/NOTICE 아직 준비 중인 모드입니다.");
+					return;
+				}
+				mode = newMode;
+				ready.clear(); // 모드가 바뀌면 모두 다시 준비
+				broadcast("/MODE " + mode + " " + host());
+				broadcast("/LOBBY_RESET"); // 클라이언트의 준비 버튼도 초기화
 			}
 		}
 
