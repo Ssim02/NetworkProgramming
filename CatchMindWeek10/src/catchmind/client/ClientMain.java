@@ -14,8 +14,11 @@ import java.util.Map;
 import java.util.concurrent.*;
 import javax.imageio.ImageIO;
 import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.AudioInputStream;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.Clip;
+import javax.sound.sampled.FloatControl;
+import javax.sound.sampled.UnsupportedAudioFileException;
 import javax.sound.sampled.LineUnavailableException;
 import javax.swing.*;
 import javax.swing.border.*;
@@ -64,6 +67,11 @@ public class ClientMain extends JFrame {
     private final JButton readyButton = new JButton("준비");
     private final JButton clear = new JButton("전체 지우기");
     private final JCheckBox sound = new JCheckBox("효과음", true);
+    private static final int DEFAULT_BGM_VOLUME = 25;
+    private final JCheckBox bgm = new JCheckBox("BGM", true);
+    private final JSlider bgmVolume = new JSlider(0, 100, DEFAULT_BGM_VOLUME);
+    private final LobbyMusic lobbyMusic = new LobbyMusic();
+    private boolean showingResults;
     private final JLabel game = new JLabel("서버에 접속하세요.");
     private final JLabel promptLabel = new JLabel("제시어");
     private final JLabel prompt = new JLabel();
@@ -240,6 +248,25 @@ public class ClientMain extends JFrame {
         sound.setOpaque(false);
         sound.setForeground(Color.WHITE);
         footer.add(sound);
+        bgm.setOpaque(false);
+        bgm.setForeground(Color.WHITE);
+        bgm.addActionListener(e -> updateReadyButton());
+        JLabel volumePercent = label(DEFAULT_BGM_VOLUME + "%", 12, Color.WHITE, false);
+        volumePercent.setPreferredSize(new Dimension(38, volumePercent.getPreferredSize().height));
+        bgmVolume.setPreferredSize(new Dimension(106, bgmVolume.getPreferredSize().height));
+        bgmVolume.setOpaque(false);
+        bgmVolume.setToolTipText("BGM 음량");
+        bgmVolume.getAccessibleContext().setAccessibleName("BGM 음량");
+        bgmVolume.addChangeListener(e -> {
+            volumePercent.setText(bgmVolume.getValue() + "%");
+            updateReadyButton();
+        });
+        JPanel musicControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        musicControls.setOpaque(false);
+        musicControls.add(bgm);
+        musicControls.add(bgmVolume);
+        musicControls.add(volumePercent);
+        footer.add(musicControls);
         footer.add(resultButton);
         footer.add(game);
         JPanel modes = new JPanel(new FlowLayout(FlowLayout.LEFT, 7, 2));
@@ -274,7 +301,11 @@ public class ClientMain extends JFrame {
         connect.addActionListener(e -> connect());
         send.addActionListener(e -> sendChat()); input.addActionListener(e -> sendChat());
         addWindowListener(new WindowAdapter() {
-            public void windowClosing(WindowEvent e) { close(socket); sender.shutdownNow(); }
+            public void windowClosing(WindowEvent e) {
+                lobbyMusic.close();
+                close(socket);
+                sender.shutdownNow();
+            }
         });
         pack();
         Rectangle usableScreen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
@@ -327,7 +358,7 @@ public class ClientMain extends JFrame {
         resultTable.addTableModelListener(e -> refreshStandings());
 
         JButton back = resultBackButton();
-        back.addActionListener(e -> viewLayout.show(views, "board"));
+        back.addActionListener(e -> showView(false));
         JPanel actions = new JPanel(new BorderLayout(8, 0));
         actions.setOpaque(false);
         scoreRules.setOpaque(false);
@@ -347,7 +378,7 @@ public class ClientMain extends JFrame {
         actions.add(resultActions, BorderLayout.EAST);
         panel.add(actions, BorderLayout.SOUTH);
         resultButton.setEnabled(false);
-        resultButton.addActionListener(e -> viewLayout.show(views, "results"));
+        resultButton.addActionListener(e -> showView(true));
         JPanel backdrop = new JPanel(new BorderLayout());
         backdrop.setBackground(ClientMain.BLUE);
         backdrop.add(panel);
@@ -662,7 +693,7 @@ public class ClientMain extends JFrame {
                 if (galleryDialog != null) galleryDialog.dispose();
                 answerTimer.stop();
                 board.hideResult();
-                viewLayout.show(views, "board");
+                showView(false);
                 round = id;
                 active = true;
                 drawerName = p[2];
@@ -811,7 +842,7 @@ public class ClientMain extends JFrame {
         resultTable.setRowCount(0);
         for (Object[] row : rows) resultTable.addRow(row);
         updateScoreCards();
-        viewLayout.show(views, "results");
+        showView(true);
         resultButton.setEnabled(true); // 게임이 끝나면 준비 버튼 켜기
         updateReadyButton(); // 게임 종료 후에도 다시 준비 가능
     }
@@ -837,7 +868,7 @@ public class ClientMain extends JFrame {
                 board.hideResult();
                 board.clear();
                 if (galleryDialog != null) galleryDialog.dispose();
-                viewLayout.show(views, "board");
+                showView(false);
                 drawerName = step[4];
                 updatePlayerBadges();
                 game.setText("그림 이어말하기 " + step[2] + "/" + step[3] + " · " + step[4]);
@@ -865,6 +896,7 @@ public class ClientMain extends JFrame {
             case "/RELAY_REVEAL" -> {
                 clearRelayTurn();
                 revealing = true;
+                updateReadyButton();
                 relayItems.clear();
                 relayOutcome = switch (fields.length > 1 ? fields[1] : "") {
                     case "COMPLETE" -> "모든 참가자가 이어말하기를 마쳤어요.";
@@ -935,7 +967,7 @@ public class ClientMain extends JFrame {
                 galleryButton.setEnabled(!drawings.isEmpty());
                 resultButton.setEnabled(true);
                 status.setText("이어말하기 종료");
-                viewLayout.show(views, "results");
+                showView(true);
                 updateReadyButton();
             }
             default -> { return false; }
@@ -1098,8 +1130,16 @@ public class ClientMain extends JFrame {
         }
     }
 
+    private void showView(boolean results) {
+        showingResults = results;
+        viewLayout.show(views, results ? "results" : "board");
+        SwingUtilities.invokeLater(this::updateReadyButton);
+    }
+
     private void updateReadyButton() {
         boolean playing = relayId != 0 || revealing || active || (round > 0 && !matchFinished);
+        lobbyMusic.update(bgm.isSelected() && out != null && !playing && !showingResults,
+                bgmVolume.getValue());
         boolean canSelect = out != null && !playing && nickname.getText().trim().equals(roomHost);
         modeButtons.forEach((option, button) -> {
             button.setSelected(option == mode);
@@ -1197,7 +1237,7 @@ public class ClientMain extends JFrame {
         inkLabel.setText("");
         board.hideResult();
         resetScores();
-        viewLayout.show(views, "board");
+        showView(false);
         setGuessingAllowed(false, "라운드 대기 중");
         round = 0;
         roomHost = null;
@@ -1407,6 +1447,78 @@ public class ClientMain extends JFrame {
 
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> new ClientMain().setVisible(true));
+    }
+
+    private static final class LobbyMusic {
+        private final ExecutorService audioThread = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "lobby-music");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private record Playback(boolean playing, int volume) {}
+
+        private volatile Playback requested = new Playback(false, DEFAULT_BGM_VOLUME);
+        private Clip clip;
+
+        // 장치 접근을 직렬화하고, 긴 로딩 중에 바뀐 설정도 재생 직전에 다시 읽는다.
+        void update(boolean playing, int volume) {
+            Playback next = new Playback(playing, volume);
+            if (next.equals(requested) || audioThread.isShutdown()) return;
+            requested = next;
+            audioThread.execute(this::sync);
+        }
+
+        private void sync() {
+            Playback state = requested;
+            if (!state.playing() || state.volume() == 0) {
+                if (clip != null) clip.stop();
+                return;
+            }
+            try {
+                if (clip == null) open();
+                state = requested;
+                if (!state.playing() || state.volume() == 0) {
+                    clip.stop();
+                    return;
+                }
+                applyVolume(state.volume());
+                if (!clip.isRunning()) clip.loop(Clip.LOOP_CONTINUOUSLY);
+            } catch (IOException | LineUnavailableException | UnsupportedAudioFileException | IllegalArgumentException e) {
+                System.err.println("BGM 재생 불가: " + e.getMessage());
+            }
+        }
+
+        private void applyVolume(int volume) {
+            if (clip.isControlSupported(FloatControl.Type.MASTER_GAIN)) {
+                FloatControl gain = (FloatControl) clip.getControl(FloatControl.Type.MASTER_GAIN);
+                float decibels = (float) (20 * Math.log10(volume / 100.0));
+                gain.setValue(Math.clamp(decibels, gain.getMinimum(), gain.getMaximum()));
+            } else if (clip.isControlSupported(FloatControl.Type.VOLUME)) {
+                FloatControl control = (FloatControl) clip.getControl(FloatControl.Type.VOLUME);
+                control.setValue(Math.clamp(volume / 100f, control.getMinimum(), control.getMaximum()));
+            }
+        }
+
+        private void open() throws IOException, LineUnavailableException, UnsupportedAudioFileException {
+            java.net.URL resource = ClientMain.class.getResource("audio/lobby.wav");
+            if (resource == null) throw new IOException("audio/lobby.wav 파일을 찾을 수 없습니다.");
+            try (AudioInputStream audio = AudioSystem.getAudioInputStream(resource)) {
+                Clip player = AudioSystem.getClip();
+                try {
+                    player.open(audio);
+                    clip = player;
+                } finally {
+                    if (clip == null) player.close();
+                }
+            }
+        }
+
+        void close() {
+            requested = new Playback(false, requested.volume());
+            if (audioThread.isShutdown()) return;
+            audioThread.execute(() -> { if (clip != null) clip.close(); });
+            audioThread.shutdown();
+        }
     }
 
     private static final class SoundPlayer {
