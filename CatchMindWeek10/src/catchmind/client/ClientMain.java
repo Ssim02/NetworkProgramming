@@ -6,11 +6,13 @@ import java.awt.image.BufferedImage;
 import java.io.*;
 import java.net.*;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
+import javax.imageio.ImageIO;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.Clip;
@@ -27,7 +29,33 @@ public class ClientMain extends JFrame {
     private boolean matchFinished;
     private final Map<String, Integer> scores = new LinkedHashMap<>();
     private RoundResult lastResult;
+    private final List<DrawingSnapshot> drawings = new ArrayList<>();
+    private JDialog galleryDialog;
+    private final JButton galleryButton = new JButton("이번 판 그림 모아보기");
     private int playerCount;
+    private enum Mode {
+        CLASSIC("기본 그림 퀴즈"), INK("제한 붓"), RELAY("그림 이어말하기");
+
+        final String label;
+        Mode(String label) { this.label = label; }
+    }
+
+    private final Map<Mode, JToggleButton> modeButtons = new LinkedHashMap<>();
+    private Mode mode = Mode.CLASSIC;
+    private String roomHost;
+    private boolean relayMatch;
+    private int relayId;
+    private BufferedImage relayReference;
+    private JDialog referenceDialog;
+    private final JButton referenceButton = new JButton("이전 그림");
+    private final JLabel inkLabel = new JLabel();
+    private final JButton relaySubmit = new JButton("그림 제출");
+    private final JButton relayResult = new JButton("이어말하기 결과");
+    private final List<RelayItem> relayItems = new ArrayList<>();
+    private final StringBuilder pictureData = new StringBuilder();
+    private int pictureIndex = -1;
+    private boolean revealing;
+    private String relayOutcome;
     private boolean readySubmitted;
     private boolean active;
     private String drawerName;
@@ -75,6 +103,8 @@ public class ClientMain extends JFrame {
     private final JLabel resultScoreStatus = new JLabel("서버 점수 대기 중");
     private final JLabel resultAnswer = new JLabel();
     private final JPanel standingRows = new JPanel();
+    private final JPanel standings = new JPanel(new BorderLayout(0, 8));
+    private final JPanel scoreRules = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 7));
     private final DefaultTableModel resultTable = new DefaultTableModel(new String[]{"순위", "참가자", "누적 점수"}, 0) {
         @Override
         public boolean isCellEditable(int row, int column) {
@@ -124,6 +154,12 @@ public class ClientMain extends JFrame {
         promptLabel.setBorder(new EmptyBorder(4, 10, 4, 10));
         promptBar.add(promptLabel);
         promptBar.add(prompt);
+        referenceButton.setPreferredSize(new Dimension(128, 62));
+        referenceButton.setHorizontalTextPosition(SwingConstants.RIGHT);
+        referenceButton.setToolTipText("이전 참가자의 그림 크게 보기");
+        referenceButton.setVisible(false);
+        referenceButton.addActionListener(e -> showRelayReference());
+        promptBar.add(referenceButton);
         answerTimer.setRepeats(false);
         showPrompt("제시어", "라운드를 기다리는 중", false);
         canvasBox.add(promptBar, BorderLayout.NORTH);
@@ -146,12 +182,19 @@ public class ClientMain extends JFrame {
         widths.addActionListener(e -> board.width = (Integer) widths.getSelectedItem());
         controls.add(widths);
         board.onDraw = this::sendDraw;
+        board.onInkExhausted = () -> board.showInkWarning();
+        board.onPenUp = () -> sendRaw("/PEN_UP " + drawingId());
         clear.addActionListener(e -> {
             if (!board.drawingAllowed) return;
-            board.clear();
-            sendRaw("/CLEAR " + round);
+            board.previous = null;
+            sendRaw("/CLEAR " + drawingId());
         });
         controls.add(clear);
+        inkLabel.setForeground(NAVY);
+        controls.add(inkLabel);
+        relaySubmit.setVisible(false);
+        relaySubmit.addActionListener(e -> sendRaw("/RELAY_FINISH_DRAW " + relayId));
+        controls.add(relaySubmit);
         canvasBox.add(controls, BorderLayout.SOUTH);
         center.add(canvasBox, BorderLayout.CENTER);
 
@@ -199,7 +242,27 @@ public class ClientMain extends JFrame {
         footer.add(sound);
         footer.add(resultButton);
         footer.add(game);
-        root.add(footer, BorderLayout.SOUTH);
+        JPanel modes = new JPanel(new FlowLayout(FlowLayout.LEFT, 7, 2));
+        modes.setOpaque(false);
+        modes.add(label("게임 모드", 13, Color.WHITE, true));
+        ButtonGroup modeGroup = new ButtonGroup();
+        for (Mode option : Mode.values()) {
+            JToggleButton button = new JToggleButton(option.label);
+            modeGroup.add(button);
+            button.setEnabled(false);
+            button.setSelected(option == mode);
+            button.addActionListener(e -> {
+                modeButtons.get(mode).setSelected(true);
+                sendRaw("/MODE " + option.name());
+            });
+            modeButtons.put(option, button);
+            modes.add(button);
+        }
+        JPanel bottom = new JPanel(new GridLayout(2, 1, 0, 1));
+        bottom.setOpaque(false);
+        bottom.add(modes);
+        bottom.add(footer);
+        root.add(bottom, BorderLayout.SOUTH);
         readyButton.setEnabled(false);
         clear.setEnabled(false);
         readyButton.addActionListener(e -> {
@@ -241,7 +304,6 @@ public class ClientMain extends JFrame {
         hero.add(labels, BorderLayout.CENTER);
         panel.add(hero, BorderLayout.NORTH);
 
-        JPanel standings = new JPanel(new BorderLayout(0, 8));
         standings.setOpaque(false);
         JPanel rowHeader = new JPanel(new BorderLayout(5, 0));
         rowHeader.setOpaque(false);
@@ -268,13 +330,21 @@ public class ClientMain extends JFrame {
         back.addActionListener(e -> viewLayout.show(views, "board"));
         JPanel actions = new JPanel(new BorderLayout(8, 0));
         actions.setOpaque(false);
-        JPanel rules = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 7));
-        rules.setOpaque(false);
-        rules.add(label("정답 +100, +70, +40", 12, RESULT_CYAN, true)); // 점수 입력을 빨리 한 순서대로 1등, 2등, 3등 순서로 점수 차등 부여
-        rules.add(label("오답 -10", 12, RESULT_PINK, true));
-        rules.setToolTipText("점수 계산과 반영은 서버에서 처리합니다.");
-        actions.add(rules, BorderLayout.CENTER);
-        actions.add(back, BorderLayout.EAST);
+        scoreRules.setOpaque(false);
+        scoreRules.add(label("정답 +100, +70, +40", 12, RESULT_CYAN, true));
+        scoreRules.add(label("오답 -10", 12, RESULT_PINK, true));
+        scoreRules.setToolTipText("점수 계산과 반영은 서버에서 처리합니다.");
+        actions.add(scoreRules, BorderLayout.CENTER);
+        JPanel resultActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        resultActions.setOpaque(false);
+        galleryButton.setEnabled(false);
+        galleryButton.addActionListener(e -> showGallery());
+        resultActions.add(galleryButton);
+        relayResult.setVisible(false);
+        relayResult.addActionListener(e -> showRelayResult());
+        resultActions.add(relayResult);
+        resultActions.add(back);
+        actions.add(resultActions, BorderLayout.EAST);
         panel.add(actions, BorderLayout.SOUTH);
         resultButton.setEnabled(false);
         resultButton.addActionListener(e -> viewLayout.show(views, "results"));
@@ -471,7 +541,14 @@ public class ClientMain extends JFrame {
                 DataOutputStream writer = new DataOutputStream(s.getOutputStream());
                 writer.writeUTF("/JOIN " + name); writer.flush();
                 String response = reader.readUTF();
-                if (!response.startsWith("/JOIN_OK ")) throw new IOException(response);
+                if (!response.startsWith("/JOIN_OK ")) {
+                    throw new IOException(switch (response) {
+                        case "/ERROR DUPLICATE_NAME" -> "이미 사용 중인 닉네임이에요.";
+                        case "/ERROR ROOM_FULL" -> "방이 가득 찼어요.";
+                        case "/ERROR GAME_IN_PROGRESS" -> "게임이 끝난 뒤 들어올 수 있어요.";
+                        default -> response;
+                    });
+                }
                 s.setSoTimeout(0); socket = s; out = writer;
                 SwingUtilities.invokeLater(() -> {
                     chat.setText("");
@@ -503,11 +580,25 @@ public class ClientMain extends JFrame {
 
     private void handle(String message) {
         try {
-            if (handleRound(message)) return;
+            if (handleRelay(message) || handleRound(message)) return;
         } catch (NumberFormatException e) {
             return;
         }
+        if (message.startsWith("/MODE ")) {
+            String[] parts = message.split(" ");
+            if (parts.length != 3) return;
+            try { mode = Mode.valueOf(parts[1]); }
+            catch (IllegalArgumentException e) { return; }
+            roomHost = parts[2];
+            updateReadyButton();
+            return;
+        }
         if (handleDrawing(message)) return;
+        if (message.equals("/LOBBY_RESET")) {
+            readySubmitted = false;
+            updateReadyButton();
+            return;
+        }
         if (message.startsWith("/PLAYERS ")) {
             String list = message.substring(9).trim();
             String[] users = list.isEmpty() ? new String[0] : list.split(" ");
@@ -515,6 +606,16 @@ public class ClientMain extends JFrame {
                 readySubmitted = false;
             }
             playerCount = users.length;
+            if (active && drawerName != null) {
+                if (!List.of(users).contains(drawerName)) {
+                    setGuessingAllowed(false, "출제자 퇴장");
+                    game.setText("출제자가 나갔어요. 서버의 라운드 종료를 기다리는 중");
+                } else if (playerCount < 2) {
+                    setDrawingAllowed(false);
+                    setGuessingAllowed(false, "참가 인원 부족");
+                    game.setText("참가 인원이 부족해요. 서버의 라운드 종료를 기다리는 중");
+                }
+            }
             for (int i = 0; i < names.length; i++) {
                 names[i].setText(i < users.length ? users[i] : "빈 자리");
             }
@@ -524,13 +625,16 @@ public class ClientMain extends JFrame {
             updateReadyButton();
         } else {
             String me = nickname.getText().trim();
-            if (message.startsWith("/NOTICE " + me + " 님 정답!")) {
-            	setGuessingAllowed(false, "정답!"); // 맞혔으면 입력칸 끄기
-            } else if (message.startsWith("/NOTICE " + me + " 님 오답!")) {
-            	guessHint.setText("오답!"); // 다시 시도할 수 있게 입력칸은 그대로
+            if (active && sound.isSelected() && message.matches("/NOTICE [가-힣a-zA-Z0-9_]{1,12} 님 정답! .*")) {
+                SoundPlayer.play(SoundPlayer.CORRECT);
             }
-        	
-        	String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
+            if (message.startsWith("/NOTICE " + me + " 님 정답!")) {
+               setGuessingAllowed(false, "정답!"); // 맞혔으면 입력칸 끄기
+            } else if (message.startsWith("/NOTICE " + me + " 님 오답!")) {
+               guessHint.setText("오답!"); // 다시 시도할 수 있게 입력칸은 그대로
+            }
+           
+           String text = message.startsWith("/CHAT_MSG ") ? message.substring(10)
                     : message.startsWith("/NOTICE ") ? "[안내] " + message.substring(8) : message;
             chat.append(text + "\n"); chat.setCaretPosition(chat.getDocument().getLength());
         }
@@ -555,6 +659,7 @@ public class ClientMain extends JFrame {
                 if (matchFinished) {
                     resetScores();
                 }
+                if (galleryDialog != null) galleryDialog.dispose();
                 answerTimer.stop();
                 board.hideResult();
                 viewLayout.show(views, "board");
@@ -577,6 +682,11 @@ public class ClientMain extends JFrame {
                 roundClock.restart();
                 if (sound.isSelected()) SoundPlayer.play(SoundPlayer.START);
             }
+            case "/MISSION", "/INK" -> {
+                if (p.length != 3 || !active || relayId != 0 || Integer.parseInt(p[1]) != round) return true;
+                board.canStartStroke = Integer.parseInt(p[2]) > 0;
+                inkLabel.setText("제한 붓 · 남은 " + p[2] + "획");
+            }
             case "/WORD" -> {
                 if (message.startsWith("/WORD ") && active && board.drawingAllowed) {
                     showPrompt("제시어", message.substring(6), true);
@@ -585,9 +695,16 @@ public class ClientMain extends JFrame {
             case "/RESULT" -> {
                 String[] resultParts = message.split(" ", 4);
                 if (resultParts.length != 4 || !active || !resultParts[1].equals(Integer.toString(round))) return true;
+                String roundDrawer = drawerName;
                 endRound();
                 String winner = resultParts[2];
                 String answer = resultParts[3];
+                BufferedImage canvas = new BufferedImage(Board.WIDTH, Board.HEIGHT, BufferedImage.TYPE_INT_RGB);
+                Graphics2D graphics = canvas.createGraphics();
+                graphics.drawImage(board.image, 0, 0, null);
+                graphics.dispose();
+                drawings.add(new DrawingSnapshot(round, roundDrawer, answer, canvas));
+                galleryButton.setEnabled(true);
                 boolean correct = !winner.equals("-");
                 String result = correct ? winner + " 정답!" : "시간 초과";
                 Map<String, Integer> roundScores = scoreRound == round ? scores : Map.of();
@@ -598,9 +715,7 @@ public class ClientMain extends JFrame {
                 answerTimer.restart();
                 board.showResult(correct ? "정답!" : "시간 초과", answer,
                         correct ? winner + " 님이 맞혔어요!" : "맞힌 참가자가 없어요");
-                if (sound.isSelected()) {
-                    SoundPlayer.play(correct ? SoundPlayer.CORRECT : SoundPlayer.TIMEOUT);
-                }
+                if (!correct && sound.isSelected()) SoundPlayer.play(SoundPlayer.TIMEOUT);
             }
             case "/ROUND_ABORT" -> {
                 if (p.length != 2 || !active || !p[1].equals(Integer.toString(round))) return true;
@@ -617,6 +732,13 @@ public class ClientMain extends JFrame {
                         status.setText("라운드가 끝난 뒤 준비할 수 있어요.");
                     }
                     case "INVALID_CHAT" -> status.setText("한 줄에 1~200자로 입력하세요.");
+                    case "MODE_LOCKED" -> status.setText("대기실에서 방장만 모드를 바꿀 수 있어요.");
+                    case "INK_EMPTY" -> {
+                        board.canStartStroke = false;
+                        board.showInkWarning();
+                    }
+                    case "RELAY_EMPTY" -> status.setText("그림을 그린 뒤 제출하세요");
+                    case "RELAY_PRIVATE" -> guessHint.setText("이어말하기 중에는 채팅을 사용할 수 없어요");
                     case "ANSWER_LEAK" -> status.setText("정답은 채팅으로 보낼 수 없어요.");
                     case "UNKNOWN_COMMAND" -> {
                         if (!readySubmitted || active) return false;
@@ -684,7 +806,7 @@ public class ClientMain extends JFrame {
             resultSummary.setText((champions.size() > 1 ? "공동 우승 · " : "우승 · ") + String.join(", ", champions));
         }
         resultAnswer.setText(lastResult != null && 
-        		lastResult.number() == round ? round + "라운드 종료 · 정답 " + lastResult.answer() : "게임 종료");
+              lastResult.number() == round ? round + "라운드 종료 · 정답 " + lastResult.answer() : "게임 종료");
         resultScoreStatus.setText("서버 확정 결과");
         resultTable.setRowCount(0);
         for (Object[] row : rows) resultTable.addRow(row);
@@ -694,6 +816,216 @@ public class ClientMain extends JFrame {
         updateReadyButton(); // 게임 종료 후에도 다시 준비 가능
     }
 
+    private boolean handleRelay(String message) {
+        if (!message.startsWith("/RELAY_")) return false;
+        String[] fields = message.split(" ", 4);
+        switch (fields[0]) {
+            case "/RELAY_STEP" -> {
+                String[] step = message.split(" ");
+                if (step.length != 7) return true;
+                if (step[2].equals("1")) {
+                    resetScores();
+                    relayMatch = true;
+                    updateScoreCards();
+                    round = 0;
+                    readySubmitted = false;
+                } else clearRelayTurn();
+                relayId = Integer.parseInt(step[1]);
+                boolean firstTurn = step[2].equals("1");
+                boolean myTurn = nickname.getText().trim().equals(step[4]);
+                answerTimer.stop();
+                board.hideResult();
+                board.clear();
+                if (galleryDialog != null) galleryDialog.dispose();
+                viewLayout.show(views, "board");
+                drawerName = step[4];
+                updatePlayerBadges();
+                game.setText("그림 이어말하기 " + step[2] + "/" + step[3] + " · " + step[4]);
+                showPrompt("이어 그리기", myTurn ? (firstTurn ? "제시어를 기다리는 중" : "이전 그림을 받는 중")
+                        : "다른 참가자의 차례예요", false);
+                setDrawingAllowed(false);
+                setGuessingAllowed(false, "그림 이어말하기");
+                relaySubmit.setVisible(myTurn);
+                relaySubmit.setEnabled(false);
+                input.setEnabled(false);
+                send.setEnabled(false);
+                roundDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Integer.parseInt(step[6]));
+                updateCountdown();
+                roundClock.restart();
+                updateReadyButton();
+            }
+            case "/RELAY_PROMPT" -> {
+                String[] promptParts = message.split(" ", 3);
+                if (promptParts.length == 3 && Integer.parseInt(promptParts[1]) == relayId && relaySubmit.isVisible()) {
+                    showPrompt("그릴 내용", promptParts[2], true);
+                    setDrawingAllowed(true);
+                    relaySubmit.setEnabled(true);
+                }
+            }
+            case "/RELAY_REVEAL" -> {
+                clearRelayTurn();
+                revealing = true;
+                relayItems.clear();
+                relayOutcome = switch (fields.length > 1 ? fields[1] : "") {
+                    case "COMPLETE" -> "모든 참가자가 이어말하기를 마쳤어요.";
+                    case "TIMEOUT" -> "시간이 끝나 지금까지 제출된 내용을 공개해요.";
+                    default -> "이어말하기가 중단되어 제출된 내용만 공개해요.";
+                };
+            }
+            case "/RELAY_TEXT" -> {
+                if (revealing && fields.length == 4 && Integer.parseInt(fields[1]) == relayItems.size())
+                    relayItems.add(new RelayItem(fields[2], fields[3], null));
+            }
+            case "/RELAY_ART" -> {
+                if (revealing && fields.length == 3 && Integer.parseInt(fields[1]) == relayItems.size())
+                    relayItems.add(new RelayItem(fields[2], null, null));
+            }
+            case "/RELAY_PICTURE" -> {
+                if (fields.length == 2 && (revealing || relayId != 0)) {
+                    pictureIndex = Integer.parseInt(fields[1]);
+                    pictureData.setLength(0);
+                }
+            }
+            case "/RELAY_DATA" -> {
+                if (pictureIndex >= 0 && fields.length == 2 && pictureData.length() + fields[1].length() <= 1100000)
+                    pictureData.append(fields[1]);
+            }
+            case "/RELAY_PICTURE_END" -> {
+                if (pictureIndex < 0 || fields.length != 2 || Integer.parseInt(fields[1]) != pictureIndex) return true;
+                try {
+                    byte[] png = Base64.getDecoder().decode(pictureData.toString());
+                    BufferedImage picture = ImageIO.read(new ByteArrayInputStream(png));
+                    if (picture != null && picture.getWidth() == Board.WIDTH && picture.getHeight() == Board.HEIGHT) {
+                        if (revealing && pictureIndex < relayItems.size()) {
+                            RelayItem item = relayItems.get(pictureIndex);
+                            relayItems.set(pictureIndex, new RelayItem(item.player(), null, picture));
+                        } else if (!revealing && relayId != 0 && relaySubmit.isVisible()) {
+                            relayReference = picture;
+                            referenceButton.setIcon(new ImageIcon(picture.getScaledInstance(90, 53, Image.SCALE_SMOOTH)));
+                            referenceButton.setText("");
+                            referenceButton.getAccessibleContext().setAccessibleName("이전 그림 크게 보기");
+                            referenceButton.setVisible(true);
+                            showPrompt("이어 그리기", "이전 그림을 보고 빈 그림판에 그려 보세요", false);
+                            setDrawingAllowed(true);
+                            relaySubmit.setEnabled(true);
+                        }
+                    }
+                } catch (IOException | IllegalArgumentException ignored) {
+                    guessHint.setText("그림을 표시할 수 없어요.");
+                } finally {
+                    pictureIndex = -1;
+                    pictureData.setLength(0);
+                }
+            }
+            case "/RELAY_DONE" -> {
+                revealing = false;
+                relayResult.setVisible(!relayItems.isEmpty());
+                matchFinished = true;
+                resultHeading.setText("그림 이어말하기 결과");
+                resultSummary.setText(relayOutcome);
+                resultAnswer.setText("첫 제시어부터 마지막 그림까지 확인해 보세요");
+                standings.setVisible(false);
+                scoreRules.setVisible(false);
+                for (int i = 1; i < relayItems.size(); i++) {
+                    RelayItem item = relayItems.get(i);
+                    if (item.picture() != null) {
+                        drawings.add(new DrawingSnapshot(i, item.player(), relayItems.getFirst().text(), item.picture()));
+                    }
+                }
+                galleryButton.setEnabled(!drawings.isEmpty());
+                resultButton.setEnabled(true);
+                status.setText("이어말하기 종료");
+                viewLayout.show(views, "results");
+                updateReadyButton();
+            }
+            default -> { return false; }
+        }
+        return true;
+    }
+
+    private void clearRelayTurn() {
+        boolean wasRelaying = relayId != 0;
+        relayId = 0;
+        if (wasRelaying) endRound();
+        relayReference = null;
+        referenceButton.setVisible(false);
+        referenceButton.setIcon(null);
+        if (referenceDialog != null) referenceDialog.dispose();
+        referenceDialog = null;
+        revealing = false;
+        pictureIndex = -1;
+        pictureData.setLength(0);
+        relaySubmit.setVisible(false);
+        input.setEnabled(out != null);
+        send.setEnabled(out != null);
+    }
+
+    private void showRelayReference() {
+        if (relayReference == null) return;
+        if (referenceDialog != null && referenceDialog.isShowing()) {
+            referenceDialog.toFront();
+            return;
+        }
+        referenceDialog = new JDialog(this, "이전 참가자의 그림", false);
+        referenceDialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        referenceDialog.add(new JLabel(new ImageIcon(relayReference)));
+        referenceDialog.pack();
+        referenceDialog.setLocationRelativeTo(this);
+        referenceDialog.setVisible(true);
+    }
+
+    private void showRelayResult() {
+        JTabbedPane steps = new JTabbedPane();
+        for (int i = 0; i < relayItems.size(); i++) {
+            RelayItem item = relayItems.get(i);
+            JPanel page = new JPanel(new BorderLayout(0, 10));
+            page.setBorder(new EmptyBorder(12, 12, 12, 12));
+            if (item.picture() != null) {
+                page.add(new JLabel(new ImageIcon(item.picture())), BorderLayout.CENTER);
+            } else {
+                JTextArea text = new JTextArea(item.text() == null ? "그림을 표시할 수 없어요." : item.text(), 4, 34);
+                text.setLineWrap(true);
+                text.setWrapStyleWord(true);
+                text.setEditable(false);
+                text.setFont(font(19, true));
+                page.add(new JScrollPane(text), BorderLayout.CENTER);
+            }
+            steps.addTab(i == 0 ? "시작 제시어" : i + " · " + item.player(), page);
+        }
+        JPanel content = new JPanel(new BorderLayout(0, 8));
+        content.add(new JLabel(relayOutcome), BorderLayout.NORTH);
+        content.add(steps, BorderLayout.CENTER);
+        JOptionPane.showMessageDialog(this, content, "그림 이어말하기 결과", JOptionPane.PLAIN_MESSAGE);
+    }
+
+    private record RelayItem(String player, String text, BufferedImage picture) {}
+
+    private void showGallery() {
+        if (drawings.isEmpty()) return;
+        if (galleryDialog != null && galleryDialog.isShowing()) {
+            galleryDialog.toFront();
+            return;
+        }
+        galleryDialog = new JDialog(this, "이번 판 그림 모아보기", false);
+        galleryDialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        JTabbedPane rounds = new JTabbedPane();
+        for (DrawingSnapshot drawing : drawings) {
+            JPanel page = new JPanel(new BorderLayout(0, 8));
+            page.setBorder(new EmptyBorder(12, 12, 12, 12));
+            JLabel caption = new JLabel(drawing.answer() + "  ·  출제 " + drawing.drawer(), SwingConstants.CENTER);
+            caption.setFont(font(19, true));
+            page.add(caption, BorderLayout.NORTH);
+            page.add(new JLabel(new ImageIcon(drawing.image())), BorderLayout.CENTER);
+            rounds.addTab(drawing.round() + (round == 0 ? "단계" : "라운드"), page);
+        }
+        galleryDialog.add(rounds);
+        galleryDialog.pack();
+        galleryDialog.setLocationRelativeTo(this);
+        galleryDialog.setVisible(true);
+    }
+
+    private record DrawingSnapshot(int round, String drawer, String answer, BufferedImage image) {}
+
     private static boolean validScoreName(String name) {
         return name.matches("[가-힣a-zA-Z0-9_]{1,12}");
     }
@@ -701,7 +1033,7 @@ public class ClientMain extends JFrame {
     private void updateScoreCards() {
         for (int i = 0; i < scoreLabels.length; i++) {
             Integer points = scores.get(names[i].getText());
-            scoreLabels[i].setText(i >= playerCount ? " " : (points == null ? "— 점" : points + "점"));
+            scoreLabels[i].setText(relayMatch || i >= playerCount ? " " : (points == null ? "— 점" : points + "점"));
         }
     }
 
@@ -714,6 +1046,7 @@ public class ClientMain extends JFrame {
     private void updatePlayerBadges() {
         for (int i = 0; i < badges.length; i++) {
             if (i >= playerCount) badges[i].setText("참가 대기");
+            else if (relayId != 0) badges[i].setText(names[i].getText().equals(drawerName) ? "현재 차례" : "차례 대기");
             else if (!active) badges[i].setText("접속 중");
             else badges[i].setText(names[i].getText().equals(drawerName) ? "출제자" : "참가 중");
         }
@@ -741,8 +1074,17 @@ public class ClientMain extends JFrame {
 
     private void resetScores() {
         scores.clear();
+        relayMatch = false;
+        standings.setVisible(true);
+        scoreRules.setVisible(true);
+        clearRelayTurn();
+        relayItems.clear();
+        relayResult.setVisible(false);
         scoreRound = -1;
         lastResult = null;
+        drawings.clear();
+        galleryButton.setEnabled(false);
+        if (galleryDialog != null) galleryDialog.dispose();
         matchFinished = false;
         resultButton.setEnabled(false);
         resultTable.setRowCount(0);
@@ -757,12 +1099,18 @@ public class ClientMain extends JFrame {
     }
 
     private void updateReadyButton() {
-    	boolean playing = active || (round > 0 && !matchFinished);
+        boolean playing = relayId != 0 || revealing || active || (round > 0 && !matchFinished);
+        boolean canSelect = out != null && !playing && nickname.getText().trim().equals(roomHost);
+        modeButtons.forEach((option, button) -> {
+            button.setSelected(option == mode);
+            button.setEnabled(canSelect);
+        });
         readyButton.setText(readySubmitted ? "준비 완료" : "준비");
         readyButton.setEnabled(out != null && !playing && !readySubmitted && playerCount >= 2);
         if (out == null || playing) return;
         if (playerCount < 2) game.setText("다른 참가자를 기다리는 중");
-        else game.setText(readySubmitted ? "다른 참가자의 준비를 기다리는 중" : "모두 준비하면 자동 시작");
+        else game.setText(mode.label + " · " + (readySubmitted ? "다른 참가자의 준비를 기다리는 중"
+                : (canSelect ? "모두 준비하면 자동 시작" : "방장이 모드를 선택해요")));
     }
 
     private void updateCountdown() {
@@ -774,6 +1122,8 @@ public class ClientMain extends JFrame {
     private void endRound() {
         active = false;
         drawerName = null;
+        board.canStartStroke = true;
+        inkLabel.setText("");
         roundClock.stop();
         setDrawingAllowed(false);
         setGuessingAllowed(false, "라운드 종료");
@@ -802,7 +1152,7 @@ public class ClientMain extends JFrame {
     }
 
     private void submitGuess() {
-        if (!active || board.drawingAllowed || out == null) return;
+        if ((!active && relayId == 0) || !guessButton.isEnabled() || out == null) return;
         String answer = guessInput.getText().trim();
         if (answer.isEmpty() || answer.length() > 200) {
             guessHint.setText("1~200자로 입력하세요");
@@ -810,7 +1160,7 @@ public class ClientMain extends JFrame {
         }
         guessInput.setText("");
         guessHint.setText("제출했어요");
-        sendRaw("/GUESS " + answer);
+        sendRaw("/GUESS " + round + " " + answer);
         guessInput.requestFocusInWindow();
     }
 
@@ -822,7 +1172,7 @@ public class ClientMain extends JFrame {
         if (parts.length != (draw ? 8 : 2)) return true;
 
         try {
-            if (!active || Integer.parseInt(parts[1]) != round) return true;
+            if ((!active && relayId == 0) || Integer.parseInt(parts[1]) != drawingId()) return true;
             if (!draw) {
                 board.clear();
                 return true;
@@ -843,11 +1193,15 @@ public class ClientMain extends JFrame {
     private void reset(String reason) {
         answerTimer.stop();
         roundClock.stop();
+        board.canStartStroke = true;
+        inkLabel.setText("");
         board.hideResult();
         resetScores();
         viewLayout.show(views, "board");
         setGuessingAllowed(false, "라운드 대기 중");
         round = 0;
+        roomHost = null;
+        mode = Mode.CLASSIC;
         active = false;
         drawerName = null;
         setDrawingAllowed(false);
@@ -868,10 +1222,16 @@ public class ClientMain extends JFrame {
         sendRaw("/CHAT " + text);
     }
 
-    private void sendDraw(Point a, Point b, Color color, int width) {
+    private int drawingId() {
+        return relayId == 0 ? round : relayId;
+    }
+
+    private void sendDraw(Point a, Point b, Color color, int width, boolean first) {
         if (out == null) return;
         String rgb = String.format("%06X", color.getRGB() & 0xFFFFFF);
-        sendRaw("/DRAW " + round + " " + a.x + " " + a.y + " "
+        int id = drawingId();
+        if (first) sendRaw("/PEN_DOWN " + id + " " + a.x + " " + a.y + " " + rgb + " " + width);
+        else sendRaw("/DRAW " + id + " " + a.x + " " + a.y + " "
                 + b.x + " " + b.y + " " + rgb + " " + width);
     }
 
@@ -893,7 +1253,7 @@ public class ClientMain extends JFrame {
 
     @FunctionalInterface
     private interface DrawListener {
-        void draw(Point a, Point b, Color color, int width);
+        void draw(Point a, Point b, Color color, int width, boolean first);
     }
 
     private static class Board extends JPanel {
@@ -905,32 +1265,50 @@ public class ClientMain extends JFrame {
         private String resultTitle;
         private String resultWinner;
         private long resultStarted;
+        private int resultHoldMs = RESULT_HOLD_MS;
         private final Timer resultTimer = new Timer(16, e -> {
-            if (resultElapsed() >= RESULT_HOLD_MS + RESULT_FADE_MS) hideResult();
+            if (resultElapsed() >= resultHoldMs + RESULT_FADE_MS) hideResult();
             else repaint();
         });
         final BufferedImage image = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_RGB);
         DrawListener onDraw;
+        Runnable onPenUp;
+        Runnable onInkExhausted;
+        private Color strokeColor;
+        private int strokeWidth;
         boolean drawingAllowed;
+        boolean canStartStroke = true;
         Color color = Color.BLACK; int width = 4; Point previous;
         Board() {
             setPreferredSize(new Dimension(WIDTH, 290)); clear();
             setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
             MouseAdapter mouse = new MouseAdapter() {
                 public void mousePressed(MouseEvent e) {
-                    if (!drawingAllowed || !SwingUtilities.isLeftMouseButton(e)) return;
-                    previous = imagePoint(e.getPoint());
-                    if (new Rectangle(WIDTH, HEIGHT).contains(previous)) line(previous, previous);
-                    else previous = null;
+                    if (!drawingAllowed || previous != null || !SwingUtilities.isLeftMouseButton(e)) return;
+                    Point point = imagePoint(e.getPoint());
+                    if (!new Rectangle(WIDTH, HEIGHT).contains(point)) return;
+                    if (!canStartStroke) {
+                        if (onInkExhausted != null) onInkExhausted.run();
+                        return;
+                    }
+                    previous = point;
+                    strokeColor = color;
+                    strokeWidth = width;
+                    sendSegment(previous, previous, true);
                 }
                 public void mouseDragged(MouseEvent e) {
                     if (previous != null) {
                         Point next = clamp(imagePoint(e.getPoint()));
-                        line(previous, next);
+                        sendSegment(previous, next, false);
                         previous = next;
                     }
                 }
-                public void mouseReleased(MouseEvent e) { previous=null; }
+                public void mouseReleased(MouseEvent e) {
+                    if (previous != null && SwingUtilities.isLeftMouseButton(e)) {
+                        previous = null;
+                        if (onPenUp != null) onPenUp.run();
+                    }
+                }
             };
             addMouseListener(mouse); addMouseMotionListener(mouse);
         }
@@ -944,11 +1322,8 @@ public class ClientMain extends JFrame {
             return new Point((int) Math.floor((point.x - (getWidth() - WIDTH * scale) / 2) / scale),
                     (int) Math.floor((point.y - (getHeight() - HEIGHT * scale) / 2) / scale));
         }
-        void line(Point a, Point b) {
-            Point start = clamp(a);
-            Point end = clamp(b);
-            line(start, end, color, width);
-            if (onDraw != null) onDraw.draw(start, end, color, width);
+        private void sendSegment(Point a, Point b, boolean first) {
+            if (onDraw != null) onDraw.draw(a, b, strokeColor, strokeWidth, first);
         }
 
         static Point clamp(Point p) {
@@ -966,7 +1341,17 @@ public class ClientMain extends JFrame {
             Graphics2D g=image.createGraphics(); g.setColor(Color.WHITE);
             g.fillRect(0,0,580,340); g.dispose(); repaint();
         }
+        void showInkWarning() {
+            if (!"제한 붓".equals(resultTitle) || !resultTimer.isRunning())
+                showCard("제한 붓", "모두 사용했어요", "이번 라운드의 획을 모두 썼어요", 1400);
+        }
+
         void showResult(String title, String word, String winner) {
+            showCard(title, word, winner, RESULT_HOLD_MS);
+        }
+
+        private void showCard(String title, String word, String winner, int holdMs) {
+            resultHoldMs = holdMs;
             resultTitle = title;
             resultWord = word;
             resultWinner = winner;
@@ -998,7 +1383,7 @@ public class ClientMain extends JFrame {
             canvas.dispose();
             if (resultWord == null) return;
 
-            float alpha = 1f - Math.max(0, resultElapsed() - RESULT_HOLD_MS) / (float) RESULT_FADE_MS;
+            float alpha = 1f - Math.max(0, resultElapsed() - resultHoldMs) / (float) RESULT_FADE_MS;
             Graphics2D card = (Graphics2D) g.create();
             card.setComposite(AlphaComposite.SrcOver.derive(Math.max(0f, alpha)));
             card.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);

@@ -10,6 +10,13 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
+import java.awt.BasicStroke;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import javax.imageio.ImageIO;
+
 import java.nio.file.*;
 
 public class ServerMain {
@@ -41,6 +48,7 @@ public class ServerMain {
 
 	// [12주차 추가] 게임 상태 -> clients처럼 반드시 syncronized(ServerMain.class)안에서만 사용
 	private static final List<String> WORDS = new ArrayList<>();
+	private static final Map<String, Integer> LEVELS = new HashMap<>(); // [14주차 추가] 단어 -> 난이도 (1~3)
 	private static final int ROUND_SECONDS = 60; // 한 라운드는 60초. 테스트 시나 밸런스 조절 시에 변경하면 됨
 	private static final Set<String> ready = new HashSet<>(); // 준비한 사람 닉네임
 	private static int currentRound = 0; // 현재 라운드 번호
@@ -59,16 +67,34 @@ public class ServerMain {
 	private static Thread roundTimer = null; // 현재 라운드의 시간 종료 타이머
 	private static final List<String> solved = new ArrayList<>(); // 현재 라운드 정답자 (맞힌 순서로)
 
+	// [14주차 추가] 게임 모드: CLASSIC(기본), INK(제한 붓)
+	private static String mode = "CLASSIC";
+	private static final int[] INK_MIN = { 5, 8, 12 }; // 제한 붓 : 한 라운드에 그을 수 있는 획 수. 각각 난이도 1, 2, 3의 최소 획수
+
+	private static int ink = 0; // 이번 라운드에 남은 횟수
+
+	// [이어말하기 모드 관련 상수]
+	private static final int RELAY_SECONDS = 45; // 한 사람이 그리는 시간
+	private static final BufferedImage canvas = new BufferedImage(BOARD_WIDTH, BOARD_HEIGHT,
+			BufferedImage.TYPE_INT_RGB); // 서버의 그림판
+	private static boolean drawn = false; // 이번 차례에 그린 것이 있는지
+	private static final List<String> pictures = new ArrayList<>(); // 제출된 그림 (PNG -> Base64 문자열), 차례 순서대로
+	private static final int CHUNK = 12000; // 그림을 나누어 보낼 때 한 조각의 글자 수
+
 	public static void main(String[] args) throws IOException {
 		try (ServerSocket ss = new ServerSocket(PORT)) {
 			// [13주차 추가] 제시어 읽기 : 한글 2~10자 단어들
 			for (String line : Files.readAllLines(Path.of("words.txt"))) {
-				String w = line.trim();
+				String[] p = line.trim().split(" "); // [단어] 또는 [단어, 난이도]
+				String w = p[0];
 				if (w.matches("[가-힣]{2,10}") && !WORDS.contains(w)) {
 					WORDS.add(w);
+					if (p.length == 2) {
+						LEVELS.put(w, Integer.parseInt(p[1]));
+					}
 				}
 			}
-			System.out.println("제시어 " + WORDS.size() + "개");
+			System.out.println("제시어 " + WORDS.size() + "개 (난이도 지정 " + LEVELS.size() + "개)");
 
 			server = ss; // 필드에 보관 -> shutdown()이 닫을 수 있게
 			SwingUtilities.invokeLater(() -> createControlWindow()); // 제어 창 -> EDT에서 생성
@@ -109,19 +135,12 @@ public class ServerMain {
 		// unlock
 	}
 
-	// 보낸 사람 빼고 나머지 전원에게 전송
-	// - 그림은 보낸 사람 화면에 이미 그려져 있음(클라이언트가 먼저 그리고 나서 전송)
-	// 보낸 사람에게 다시 보내면 같은 선을 두번 그리게 되므로 -> 보낸 사람 제외하고 전송
-	// - broadcast()와 똑같이 static synchronized
-	// -> lock target이 TestServer.jclass로 같으므로, 이 메서드가 명단을 도는 동안 다른 스레드가 입장/퇴장으로 명단
-	// 변경 불간으
-	// - broadcast()와 달리 서버 콘솔에 출력하지 않음 (그림 그리기 시 /DRAW가 1초에 수십개씩 오기 때문에, 콘솔에 다
-	// 덮여버려서)
-	private static synchronized void broadcastExcept(Client sender, String message) {
+	/// [14주차 변경] 그림 메시지를 전원에게 전송 (그린 사람 포함)
+	// - 클라이언트가 서버에서 돌려받은 선만 화면에 그리므로, 보낸 사람에게도 보내야 함
+	// - broadcast()와 달리 콘솔에 출력하지 않음 (/DRAW가 너무 많이 와서)
+	private static synchronized void broadcastDraw(String message) {
 		for (Client client : clients.values()) {
-			if (client != sender) { // 명단 속 연결이 보낸 사람의 연결인지 확인
-				client.send(message);
-			}
+			client.send(message);
 		}
 	}
 
@@ -130,6 +149,12 @@ public class ServerMain {
 	// 접속자에 변동이 생길 때마다 호출해서 명단 재전송
 	private static synchronized void players() {
 		broadcast("/PLAYERS " + String.join(" ", clients.keySet()));
+		broadcast("/MODE " + mode + " " + host()); // 방장이 바뀔 수 있으므로, 같이 전송
+	}
+
+	// [14주차 추가] 방장 = 가장 먼저 들어온 사람 (아무도 없으면 "-")
+	private static String host() {
+		return clients.isEmpty() ? "-" : clients.keySet().iterator().next();
 	}
 
 	// [13주차 추가] 게임 시작 : 점수 초기화 + 출제 순서 만들기 -> 첫 라운드 시작
@@ -149,7 +174,63 @@ public class ServerMain {
 		ready.clear(); // 준비 상태 : 게임 시작 시 한 번만 비움
 
 		broadcast("/NOTICE 게임을 시작합니다. 총 " + drawerOrder.size() + "라운드");
-		startRound();
+		if (mode.equals("RELAY")) {
+			pictures.clear(); // 지난 게임의 그림 비우기
+			word = WORDS.get(0); // 첫 사람에게만 보여줄 제시어
+			startRelayTurn();
+		} else {
+			startRound();
+		}
+	}
+
+	// [14주차 추가] 이어말하기 : 서버 그림판을 흰색으로 지우기
+	private static synchronized void clearCanvas() {
+		Graphics2D g = canvas.createGraphics();
+		g.setColor(Color.WHITE);
+		g.fillRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT);
+		g.dispose();
+		drawn = false;
+	}
+
+	// [14주차 추가] 이어말하기 : 서버 그림판에 선 그리기
+	private static synchronized void drawCanvas(int x1, int y1, int x2, int y2, String color, int stroke) {
+		Graphics2D g = canvas.createGraphics();
+		g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+		g.setColor(new Color(Integer.parseInt(color, 16)));
+		g.setStroke(new BasicStroke(stroke, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+		g.drawLine(x1, y1, x2, y2);
+		g.dispose();
+		if (!color.equalsIgnoreCase("FFFFFF")) { // 지우개는 그린 것으로 치지 않음
+			drawn = true;
+		}
+	}
+
+	// [14주차 추가] 이어말하기 : 그림 하나를 여러 조각으로 나누어 전송
+	private static void sendPicture(Client client, int index, String picture) {
+		client.send("/RELAY_PICTURE " + index); // 시작
+		for (int i = 0; i < picture.length(); i += CHUNK) {
+			client.send("/RELAY_DATA " + picture.substring(i, Math.min(i + CHUNK, picture.length())));
+		}
+		client.send("/RELAY_PICTURE_END " + index); // 끝
+	}
+
+	// [14주차 추가] 이어말하기 : 다음 사람 차례 시작
+	private static void startRelayTurn() {
+		drawer = nextDrawer();
+		if (drawer == null) { // 모두 그림 -> 결과 공개
+			return; // 변경 예정
+		}
+		currentRound++;
+		clearCanvas(); // 차례마다 빈 그림판에서 시작
+		// /RELAY_STEP 차례번호 단계 전체단계 이름 DRAW 제한시간
+		broadcast("/RELAY_STEP " + currentRound + " " + currentRound + " " + drawerOrder.size() + " " + drawer
+				+ " DRAW " + RELAY_SECONDS);
+		Client client = clients.get(drawer);
+		if (currentRound == 1) {
+			client.send("/RELAY_PROMPT 1 " + word); // 첫 사람은 제시어를 받음
+		} else {
+			sendPicture(client, 0, pictures.get(pictures.size() - 1)); // 다음 사람부터는 바로 앞 그림만 받음
+		}
 	}
 
 	// [13주차 추가] 출제 순서에서 다음 출제자 선택
@@ -179,6 +260,11 @@ public class ServerMain {
 		solved.clear(); // 정답자 목록은 라운드마다 비움
 
 		broadcast("/START " + currentRound + " " + drawer + " " + ROUND_SECONDS);
+		if (mode.equals("INK")) { // [14주차 추가] 제한 붓 : 라운드마다 획수를 다시 채움
+			int level = LEVELS.getOrDefault(word, 2); // 난이도가 없으면 보통으로 지정(2)
+			ink = INK_MIN[level - 1] + new Random().nextInt(4); // 최소 획수 + 0~3
+			broadcast("/MISSION " + currentRound + " " + ink);
+		}
 		clients.get(drawer).send("/WORD " + word); // 제시어는 출제자에게만
 		System.out.println("(제시어: " + word + ")"); // 서버 콘솔 확인용
 
@@ -242,7 +328,11 @@ public class ServerMain {
 		// 2. 결과 + 점수 전송 (RESULT 다음에 바로 SCORE)
 		broadcast("/RESULT " + currentRound + " " + winner + " " + word);
 		sendScore();
+		closeRound();
+	}
 
+	// [14주차 주차] 라운드 정리 + 3초 뒤 다음 라운드 (정상 종료, 중단 두 경우 모두 사용)
+	private static void closeRound() {
 		// 3. 라운드 상태 초기화
 		drawer = null;
 		word = null;
@@ -271,6 +361,35 @@ public class ServerMain {
 		}, "next-round-" + finishedRound);
 		next.setDaemon(true);
 		next.start();
+	}
+
+	// [14주차 추가] 출제자를 뺀 전원이 맞혔는지
+	private static boolean allSolved() {
+		for (String n : clients.keySet()) {
+			if (!n.equals(drawer) && !solved.contains(n)) {
+				return false; // 아직 못 맞힌 사람이 존재
+			}
+		}
+		return true;
+	}
+
+	// [14주차 추가] 누가 나간 뒤 게임을 어떻게 할지 결정 (명단에서 지운 다음에 호출)
+	// 반드시 synchronized 안에서
+	private static void handleLeave() {
+		if (!gameRunning || !running) { // 게임 중이 아니거나 서버 종료 중
+			return;
+		}
+		// 1. 출제자가 나갔거나 2명 미만 -> 라운드 중단 (결과 발표 x)
+		if (drawer != null && (!clients.containsKey(drawer) || clients.size() < 2)) {
+			broadcast("/ROUND_ABORT " + currentRound);
+			closeRound();
+		}
+		// 2. 2명 미만 -> 게임 종료, 아니면 남은 사람이 전원 정답인지 확인
+		if (clients.size() < 2) {
+			endGame();
+		} else if (drawer != null && allSolved()) {
+			endRound();
+		}
 	}
 
 	// [13주차 추가] 게임 종료 : 최종 순위 전송 후 대기 상태로
@@ -430,22 +549,32 @@ public class ServerMain {
 					} else if (message.startsWith("/CLEAR")) { // 선 하나 지우기
 						handleClear(message);
 						// broadcast("/CLEAR " + name + ": " + "님이 전체 삭제 하였습니다.");
-					} else if (message.startsWith("/GUESS ")){
-						handleGuess(message.substring(7).trim());
+					} else if (message.startsWith("/GUESS ")) {
+						handleGuess(message);
+					} else if (message.startsWith("/PEN_DOWN ")) { // 그리기 시작 (마우스 누름)
+						handlePenDown(message);
+					} else if (message.startsWith("/PEN_UP ")) { // 그리기 끝 (마우스 뗌)
+						// 할 일 x -> UNKNOWN_COMMAND만 안 나가게 받아 줌
+					} else if (message.startsWith("/MODE ")) { // 게임 모드 변경
+						handleMode(message.substring(6));
 					} else if (message.equals("/READY")) {
 						handleReady();
-					} else // [!] 이 else 전에 다른 채팅 프로토콜 추가
+					} else if (message.startsWith("/RELAY_FINISH_DRAW ")) { // 이어말하기 그림 제출
+						handleRelayFinish(message);
+					} else {
 						send("/ERROR UNKNOWN_COMMAND");
+					}
 				}
 			} catch (IOException e) { // ---------- 퇴장 처리 ---------------- //
 				System.out.println("Disconnected: " + name);
 			} finally {
 				synchronized (ServerMain.class) {
 					if (joined) { // joined로 실제로 접속했던 사람인지 확인하고, 그 경우에만 접속자 명단에서 지움 (동일 닉네임 퇴장 처리 방지)
-						clients.remove(name);
-						ready.remove(name); // 준비 목록에서 제거
+						clients.remove(name); // 접속자 명단에서 제거
+						ready.clear(); // 누가 나간다면 모두 다시 준비
 						players();
 						broadcast("/NOTICE " + name + " 님이 퇴장했습니다.");
+						handleLeave();
 					}
 				}
 			}
@@ -493,12 +622,42 @@ public class ServerMain {
 				// 받은 문자열을 그대로 넘기지 않고, 검사한 값으로 다시 조립해서 보냄
 				// -> "+5"처럼 parseInt는 통과하지만 모양이 다른 값도 항상 같은 형식으로 정리됨
 				// 색은 대문자로 통일 (ff0000 -> FF0000)
-				broadcastExcept(this, "/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " "
-						+ color.toUpperCase() + " " + stroke);
+				String line = "/DRAW " + round + " " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + color.toUpperCase()
+						+ " " + stroke;
+
+				if (mode.equals("RELAY")) { // 이어말하기 : 서버 그림판에 남기고, 그린 사람에게만 보냄
+					drawCanvas(x1, y1, x2, y2, color, stroke);
+					send(line);
+				} else {
+					broadcastDraw(line);
+				}
 
 			} catch (NumberFormatException e) {
 				send("/ERROR INVALID_DRAW");
 			}
+		}
+
+		// [14주차 추가] /PEN_DOWN 라운드 x y 색 굵기
+		// 점 = 시작과 끝이 같은 선 -> /DRAW로 바꿔서 handleDraw의 검사를 그대로 사용
+		void handlePenDown(String message) {
+			String[] p = message.split(" "); // [/PEN_DOWN, 라운드, x, y, 색, 굵기]
+			if (p.length != 6) {
+				send("/ERROR INVALID_DRAW");
+				return;
+			}
+			// [14주차 추가] 제한 붓 : 획을 시작할 때마다 1획 차감
+			synchronized (ServerMain.class) {
+				if (mode.equals("INK") && name.equals(drawer)) {
+					if (ink == 0) {
+						send("/ERROR INK_EMPTY"); // 다 썼으면 그리지 않고 끝냄
+						return;
+					}
+					ink--;
+					broadcast("/INK " + currentRound + " " + ink);
+				}
+			}
+			String point = p[2] + " " + p[3];
+			handleDraw("/DRAW " + p[1] + " " + point + " " + point + " " + p[4] + " " + p[5]);
 		}
 
 		// /CLEAR 라운드
@@ -515,12 +674,59 @@ public class ServerMain {
 					send("/ERROR NOT_DRAWER");
 					return;
 				}
+				if (mode.equals("RELAY")) { // 이어말하기 : 서버 그림판도 지우고, 그린 사람에게만 보냄
+					clearCanvas();
+					send("/CLEAR " + round);
+					return;
+				}
 				// 보낸 사람은 버튼을 누를 때 이미 지웠으므로, 나머지에게만 전달
-				broadcastExcept(this, "/CLEAR " + round);
+				broadcastDraw("/CLEAR " + round);
 				// 누가 지웠는지 전원에게 안내
 				broadcast("/NOTICE " + name + " 님이 그림판을 지웠습니다."); // 안내는 NOTICE 프로토콜로
 			} catch (NumberFormatException e) {
 				send("/ERROR INVALID_CLEAR");
+			}
+		}
+
+		// [14주차 추가] /MODE 모드 : 대기실에서 방장만 변경 가능
+		void handleMode(String newMode) {
+			synchronized (ServerMain.class) {
+				if (gameRunning || !name.equals(host())) {
+					send("/ERROR MODE_LOCKED");
+					return;
+				}
+				if (!newMode.equals("CLASSIC") && !newMode.equals("INK") && !newMode.equals("RELAY")) {
+					send("/NOTICE 아직 준비 중인 모드입니다.");
+					return;
+				}
+				mode = newMode;
+				ready.clear(); // 모드가 바뀌면 모두 다시 준비
+				broadcast("/MODE " + mode + " " + host());
+				broadcast("/LOBBY_RESET"); // 클라이언트의 준비 버튼도 초기화
+			}
+		}
+
+		// [14주차 추가] /RELAY_FINISH_DRAW 차례번호 : 그림을 저장하고 다음 차례로
+		void handleRelayFinish(String message) {
+			synchronized (ServerMain.class) {
+				// 이어말하기가 아니거나, 내 차례가 아니거나, 지난 차례의 제출 -> 무시
+				if (!mode.equals("RELAY") || !name.equals(drawer)
+						|| !message.equals("/RELAY_FINISH_DRAW " + currentRound)) {
+					return;
+				}
+				if (!drawn) {
+					send("/ERROR RELAY_EMPTY"); // 빈 그림은 제출 불가
+					return;
+				}
+				try {
+					ByteArrayOutputStream png = new ByteArrayOutputStream();
+					ImageIO.write(canvas, "png", png); // 그림판 -> PNG
+					pictures.add(Base64.getEncoder().encodeToString(png.toByteArray())); // PNG -> 문자열
+				} catch (IOException e) {
+					System.out.println("그림 저장 실패: " + e.getMessage());
+					return;
+				}
+				startRelayTurn();
 			}
 		}
 
@@ -555,11 +761,18 @@ public class ServerMain {
 			}
 		}
 
-		// [13주차 추가] /GUESS 정답 : 맞히면 순서에 따라 해당 등수 점수, 틀리면 감점
-		void handleGuess(String text) {
+		// [14주차 변경] /GUESS 라운드 정답 : 맞히면 등수 점수, 틀리면 감점
+		void handleGuess(String message) {
+			String[] p = message.split(" ", 3); // [/GUESS, 라운드, 정답]
+			if (p.length != 3) {
+				send("/ERROR INVALID_GUESS");
+				return;
+			}
+			String text = p[2].trim();
 			synchronized (ServerMain.class) {
-				// 1. 라운드 중이 아니거나, 출제자거나, 이미 맞힌 사람 -> 무시
-				if (drawer == null || name.equals(drawer) || solved.contains(name)) {
+				// 1. 라운드 중이 아니거나, 지난 라운드의 답이거나, 출제자거나, 이미 맞힌 사람 -> 무시
+				if (drawer == null || !p[1].equals(String.valueOf(currentRound)) || name.equals(drawer)
+						|| solved.contains(name)) {
 					return;
 				}
 				// 2. 오답 -> 감점 (쓴 내용은 공개하지 않음)
@@ -575,14 +788,12 @@ public class ServerMain {
 				solved.add(name);
 				broadcast("/NOTICE " + name + " 님 정답! (" + solved.size() + "등 +" + point + ")");
 
-				// 4. 아직 못 맞힌 사람이 있으면 점수만 갱신하고 라운드 계속
-				for (String n : clients.keySet()) {
-					if (!n.equals(drawer) && !solved.contains(n)) {
-						sendScore();
-						return;
-					}
+				// 4. 전원 정답이면 라운드 종료, 아니면 점수만 갱신
+				if (allSolved()) {
+					endRound();
+				} else {
+					sendScore();
 				}
-				endRound(); // 전원 정답
 			}
 		}
 
